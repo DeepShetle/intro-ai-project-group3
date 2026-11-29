@@ -17,3 +17,8 @@ baseline_*.npzresults/
 
 *.pkl
 
+context_tv5_integration_visualizer_demo_9x9.md
+context_tv4_metrics_evaluation_figures_9x9.md
+context_tv3_adaptive_inference_ablation_9x9.md
+context_tv2_models_training_9x9.md
+context_tv3_adaptive_inference_ablation_9x9.md
