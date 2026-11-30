@@ -10,24 +10,17 @@ from typing import Dict, List, Set, Tuple
 import numpy as np
 
 
-def load_pilot_data(npz_path: str) -> Tuple[np.ndarray, np.ndarray]:
-    """Đọc file .npz chứa dữ liệu Sudoku pilot.
-
-    Parameters
-    ----------
-    npz_path : str
-        Đường dẫn tới file .npz chứa 'quizzes' và 'solutions'.
-
-    Returns
-    -------
-    quizzes : np.ndarray, shape (N, L), dtype int64
-        Mảng các bảng đề (0 = [MASK]).
-    solutions : np.ndarray, shape (N, L), dtype int64
-        Mảng các bảng đáp án tương ứng.
-    """
+def load_pilot_data(npz_path: str, split: str = "all"):
+    """Đọc file .npz (hỗ trợ cả Pilot 6x6 và Final 9x9)."""
     data = np.load(npz_path)
-    quizzes = data['quizzes'].astype(np.int64)
-    solutions = data['solutions'].astype(np.int64)
+    if "quizzes" in data and "solutions" in data:
+        return data["quizzes"].astype(np.int64), data["solutions"].astype(np.int64)
+    if split == "train":
+        return data["train_quizzes"].astype(np.int64), data["train_solutions"].astype(np.int64)
+    if split == "val":
+        return data["val_quizzes"].astype(np.int64), data["val_solutions"].astype(np.int64)
+    quizzes = np.concatenate([data["train_quizzes"], data["val_quizzes"]], axis=0).astype(np.int64)
+    solutions = np.concatenate([data["train_solutions"], data["val_solutions"]], axis=0).astype(np.int64)
     return quizzes, solutions
 
 
