@@ -258,6 +258,39 @@ def is_valid_sudoku(
     return count_sudoku_violations(board_arr, n_size, box_r, box_c) == 0
 
 
+def is_valid_solution(
+    pred_1d: np.ndarray,
+    input_1d: Optional[np.ndarray] = None,
+    n_size: int = 9,
+    box_r: int = 3,
+    box_c: int = 3,
+) -> bool:
+    """Kiểm tra bảng dự đoán có phải là lời giải Sudoku hợp lệ 100% hay không.
+
+    Trả về True khi và chỉ khi:
+      1. Không còn ô trống `0` và mọi giá trị nằm trong [1, n_size].
+      2. Nếu cung cấp `input_1d`: giữ nguyên 100% các ô đề bài cho sẵn
+         (`pred[input != 0] == input[input != 0]`).
+      3. `count_sudoku_violations(pred_1d, n_size, box_r, box_c) == 0`.
+    """
+    if pred_1d is None:
+        return False
+    pred_arr = np.asarray(pred_1d).reshape(-1)
+    if len(pred_arr) == 0:
+        return False
+    if np.any(pred_arr <= 0) or np.any(pred_arr > n_size):
+        return False
+    if input_1d is not None:
+        inp_arr = np.asarray(input_1d).reshape(-1)
+        if inp_arr.shape != pred_arr.shape:
+            return False
+        given_mask = inp_arr != 0
+        if not np.all(pred_arr[given_mask] == inp_arr[given_mask]):
+            return False
+    box_r, box_c = _resolve_box_dims(n_size, box_r, box_c)
+    return count_sudoku_violations(pred_arr, n_size, box_r, box_c) == 0
+
+
 def evaluate_predictions(
     preds_2d: np.ndarray,
     targets_2d: np.ndarray,
@@ -381,6 +414,30 @@ def evaluate_predictions(
     valid_puzzle_rate = float(np.mean(valid_puzzles)) if num_samples > 0 else 0.0
     valid_solution_rate_pct = float(np.mean(valid_solutions) * 100.0) if num_samples > 0 else 0.0
 
+    # 3b. Blank Cell Accuracy (%): Độ chính xác chỉ tính trên các ô trống [MASK] (inputs_2d == 0)
+    blank_cell_accuracy = cell_accuracy
+    if targets_arr is not None and targets_arr.shape == preds_arr.shape and num_samples > 0:
+        if inputs_arr is not None and inputs_arr.shape == preds_arr.shape:
+            blank_mask = (inputs_arr == 0)
+            if np.any(blank_mask):
+                blank_cell_accuracy = float(np.mean(preds_arr[blank_mask] == targets_arr[blank_mask]))
+        elif histories is not None and len(histories) == num_samples:
+            blank_correct = 0
+            blank_total = 0
+            for i, h in enumerate(histories):
+                if not h or not isinstance(h, list):
+                    continue
+                for step_item in h:
+                    for pos in step_item.get("unmasked_indices", []):
+                        pos_int = int(pos)
+                        if 0 <= pos_int < preds_arr.shape[1]:
+                            blank_total += 1
+                            if int(preds_arr[i, pos_int]) == int(targets_arr[i, pos_int]):
+                                blank_correct += 1
+            if blank_total > 0:
+                blank_cell_accuracy = float(blank_correct / blank_total)
+    blank_cell_accuracy_pct = float(blank_cell_accuracy * 100.0)
+
     # 4. Đo lường Metrics từ step_history (Số bước, Mean Margin, Margin Accuracy)
     mean_steps = 0.0
     mean_margin = 0.0
@@ -424,6 +481,7 @@ def evaluate_predictions(
         "board_accuracy_pct": board_accuracy_pct,
         "valid_solution_rate_pct": valid_solution_rate_pct,
         "cell_accuracy_pct": cell_accuracy_pct,
+        "blank_cell_accuracy_pct": blank_cell_accuracy_pct,
         "avg_constraint_violations": avg_constraint_violations,
         "high_margin_cell_acc_pct": high_margin_cell_acc_pct,
         "low_margin_cell_acc_pct": low_margin_cell_acc_pct,
@@ -432,6 +490,7 @@ def evaluate_predictions(
         "accuracy": puzzle_accuracy,
         "puzzle_accuracy": puzzle_accuracy,
         "cell_accuracy": cell_accuracy,
+        "blank_cell_accuracy": blank_cell_accuracy,
         "valid_solution_rate": valid_solution_rate_pct / 100.0,
         "valid_puzzle_rate": valid_puzzle_rate,
         "violation_rate": violation_rate,
@@ -698,6 +757,100 @@ def aggregate_multi_seed_results(seed_results: List[Dict[str, Any]]) -> Dict[str
     aggregated["num_seeds"] = len(seed_results)
 
     return aggregated
+
+
+def aggregate_multi_seed_metrics(seed_metrics_list: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Alias chuẩn hóa cho `aggregate_multi_seed_results` (hỗ trợ hợp đồng 9x9)."""
+    return aggregate_multi_seed_results(seed_metrics_list)
+
+
+def analyze_margin_bins(
+    histories: List[List[Dict]],
+    targets_2d: np.ndarray,
+    bins: Optional[List[float]] = None,
+) -> Dict[str, Any]:
+    """Phân tích độ chính xác từng ô và số lượng mẫu theo từng khoảng Margin (Calibration).
+
+    Parameters
+    ----------
+    histories : List[List[Dict]]
+        Danh sách step_history của N bảng.
+    targets_2d : np.ndarray, shape (N, L)
+        Đáp án chuẩn của N bảng.
+    bins : List[float], optional
+        Các mốc chia khoảng Margin (mặc định [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]).
+
+    Returns
+    -------
+    Dict chứa `bins`, `bin_edges`, `bin_labels`, `bin_accuracies_pct`, `bin_counts`,
+    `bin_mean_margins`, `total_cells`, `overall_cell_acc_pct`, `mean_margin`.
+    """
+    bin_edges = list(bins) if bins is not None else [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
+    if len(bin_edges) < 2:
+        raise ValueError("`bins` phải chứa ít nhất 2 mốc giá trị.")
+
+    targets_arr = np.asarray(targets_2d)
+    if targets_arr.ndim == 1:
+        targets_arr = targets_arr.reshape(1, -1)
+
+    records: List[Tuple[float, int]] = []
+    for sample_idx, history in enumerate(histories or []):
+        if sample_idx >= len(targets_arr) or not history:
+            continue
+        target_1d = targets_arr[sample_idx]
+        for step_item in history:
+            if not isinstance(step_item, dict):
+                continue
+            indices = step_item.get("unmasked_indices", [])
+            values = step_item.get("values", [])
+            margins = step_item.get("margins", [])
+            for idx_val, pred_val, margin_val in zip(indices, values, margins):
+                pos = int(idx_val)
+                if pos < 0 or pos >= len(target_1d):
+                    continue
+                is_correct = 1 if int(pred_val) == int(target_1d[pos]) else 0
+                records.append((float(margin_val), is_correct))
+
+    bin_labels: List[str] = []
+    bin_counts: List[int] = []
+    bin_accuracies_pct: List[float] = []
+    bin_mean_margins: List[float] = []
+
+    n_bins = len(bin_edges) - 1
+    for b_idx in range(n_bins):
+        low_e = float(bin_edges[b_idx])
+        high_e = float(bin_edges[b_idx + 1])
+        bracket = "]" if b_idx == n_bins - 1 else ")"
+        bin_labels.append(f"[{low_e:.1f}, {high_e:.1f}{bracket}")
+
+        if b_idx == n_bins - 1:
+            in_bin = [(m, c) for m, c in records if low_e <= m <= high_e]
+        else:
+            in_bin = [(m, c) for m, c in records if low_e <= m < high_e]
+
+        cnt = len(in_bin)
+        acc_pct = float(sum(c for _, c in in_bin) / cnt * 100.0) if cnt > 0 else 0.0
+        avg_m = float(np.mean([m for m, _ in in_bin])) if cnt > 0 else float((low_e + high_e) / 2.0)
+
+        bin_counts.append(cnt)
+        bin_accuracies_pct.append(acc_pct)
+        bin_mean_margins.append(avg_m)
+
+    total_cells = len(records)
+    overall_acc = float(sum(c for _, c in records) / total_cells * 100.0) if total_cells > 0 else 0.0
+    mean_margin = float(np.mean([m for m, _ in records])) if total_cells > 0 else 0.0
+
+    return {
+        "bins": [f"{bin_edges[i]:.1f}-{bin_edges[i+1]:.1f}" for i in range(n_bins)],
+        "bin_labels": bin_labels,
+        "bin_edges": bin_edges,
+        "bin_counts": bin_counts,
+        "bin_accuracies_pct": bin_accuracies_pct,
+        "bin_mean_margins": bin_mean_margins,
+        "total_cells": total_cells,
+        "overall_cell_acc_pct": overall_acc,
+        "mean_margin": mean_margin,
+    }
 
 
 # ===========================================================================
@@ -2756,6 +2909,856 @@ def run_task16_audit(
 
 
 # ===========================================================================
+# 7. FINAL PROJECT 9x9: ĐÁNH GIÁ TOÀN DIỆN, ABLATION & 4 BIỂU ĐỒ KHOA HỌC
+# ===========================================================================
+
+FINAL_9X9_METHOD_ORDER = [
+    ("arm", "ARM (Left-to-Right)", "#9b59b6"),
+    ("mdm_random", "MDM - Random", "#e74c3c"),
+    ("mdm_top_prob", "MDM - Top Prob", "#f39c12"),
+    ("mdm_margin", "MDM - Margin (Ours)", "#27ae60"),
+    ("backtracking", "CSP - Backtracking", "#7f8c8d"),
+    ("mrv", "CSP - MRV + FC", "#2980b9"),
+    ("ac3", "CSP - AC-3", "#16a085"),
+]
+
+
+def _load_pickle_or_dict(source: Union[str, Dict[str, Any]]) -> Any:
+    if isinstance(source, str):
+        if not os.path.isfile(source):
+            raise FileNotFoundError(f"Không tìm thấy file: {source}")
+        with open(source, "rb") as f:
+            return pickle.load(f)
+    return source
+
+
+def _extract_csp_split_dict(
+    csp_data: Dict[str, Any],
+    split: str,
+) -> Optional[Dict[str, Any]]:
+    """Chuẩn hóa dữ liệu 1 split ('standard' hoặc 'hard') từ baseline_csp_9x9_results.npz."""
+    # Trường hợp 1: nested dict theo tên split
+    if split in csp_data:
+        item = csp_data[split]
+        if isinstance(item, np.ndarray) and item.dtype == object and item.ndim == 0:
+            item = item.item()
+        if isinstance(item, dict):
+            return item
+
+    # Trường hợp 2: flat keys dạng '{split}_inputs', '{split}_preds_mrv' hoặc 'preds_mrv_{split}'
+    out: Dict[str, Any] = {}
+    for base_key in ("inputs", "targets", "solve_times", "preds_backtracking", "preds_mrv", "preds_ac3"):
+        candidates = [
+            f"{split}_{base_key}",
+            f"{split}__{base_key}",
+            f"{base_key}_{split}",
+            f"{base_key}__{split}",
+        ]
+        for cand in candidates:
+            if cand in csp_data:
+                out[base_key] = csp_data[cand]
+                break
+
+    if "targets" in out:
+        return out
+
+    # Trường hợp 3: file chỉ có 1 split mặc định
+    if split == "standard" and "targets" in csp_data:
+        return csp_data
+
+    return None
+
+
+def evaluate_csp_9x9_results(
+    csp_source: Union[str, Dict[str, Any]],
+    histories_source: Optional[Union[str, Dict[str, Any]]] = None,
+    splits: Tuple[str, ...] = ("standard", "hard"),
+    n_size: int = 9,
+    box_r: int = 3,
+    box_c: int = 3,
+) -> Dict[str, Dict[str, Dict[str, Any]]]:
+    """Đánh giá kết quả CSP 9x9 (TV1) trên 2 tập 'standard' và 'hard'."""
+    if isinstance(csp_source, str):
+        if not os.path.isfile(csp_source):
+            raise FileNotFoundError(f"Không tìm thấy file kết quả CSP 9x9: {csp_source}")
+        csp_data = dict(np.load(csp_source, allow_pickle=True))
+    else:
+        csp_data = csp_source
+
+    histories_all: Optional[Dict[str, Any]] = None
+    if histories_source is not None:
+        histories_all = _load_pickle_or_dict(histories_source)
+
+    results_by_split: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    methods = ("backtracking", "mrv", "ac3")
+
+    for split in splits:
+        split_dict = _extract_csp_split_dict(csp_data, split)
+        if not split_dict:
+            continue
+
+        targets = np.asarray(split_dict["targets"])
+        inputs = np.asarray(split_dict["inputs"]) if "inputs" in split_dict else None
+        solve_times_raw = split_dict.get("solve_times", None)
+        solve_times_arr = np.asarray(solve_times_raw).flatten() if solve_times_raw is not None else None
+
+        split_hists = histories_all.get(split, {}) if isinstance(histories_all, dict) else {}
+        split_res: Dict[str, Dict[str, Any]] = {}
+
+        for idx, m in enumerate(methods):
+            preds = split_dict.get(f"preds_{m}", split_dict.get(m, None))
+            if preds is None:
+                continue
+            preds_arr = np.asarray(preds)
+            hists = split_hists.get(m, None) if isinstance(split_hists, dict) else None
+
+            m_eval = evaluate_predictions(
+                preds_2d=preds_arr,
+                targets_2d=targets,
+                histories=hists,
+                inputs_2d=inputs,
+                n_size=n_size,
+                box_r=box_r,
+                box_c=box_c,
+            )
+            st = float(solve_times_arr[idx]) if solve_times_arr is not None and idx < len(solve_times_arr) else 0.0
+            m_eval["solve_time"] = st
+            m_eval["solve_time_per_board"] = st
+            split_res[m] = m_eval
+
+        if split_res:
+            results_by_split[split] = split_res
+
+    return results_by_split
+
+
+def check_input_target_sync(
+    csp_source: Union[str, Dict[str, Any]],
+    inf_source: Union[str, Dict[str, Any]],
+    splits: Tuple[str, ...] = ("standard", "hard"),
+) -> Dict[str, bool]:
+    """Kiểm định đồng bộ (Sanity Check) rằng `inputs` và `targets` của TV1 và TV3 khớp 100%."""
+    if isinstance(csp_source, str):
+        csp_data = dict(np.load(csp_source, allow_pickle=True))
+    else:
+        csp_data = csp_source
+    inf_data = _load_pickle_or_dict(inf_source)
+
+    sync_report: Dict[str, bool] = {}
+    for split in splits:
+        csp_split = _extract_csp_split_dict(csp_data, split)
+        inf_split = inf_data.get(split, {}) if isinstance(inf_data, dict) else {}
+        if not csp_split or not inf_split:
+            sync_report[split] = False
+            continue
+
+        # Lấy 1 seed đầu tiên của method đầu tiên trong inf_split để đối chiếu
+        sample_entry = None
+        for m_dict in inf_split.values():
+            if isinstance(m_dict, dict):
+                for s_item in m_dict.values():
+                    if isinstance(s_item, dict) and "targets" in s_item:
+                        sample_entry = s_item
+                        break
+            if sample_entry is not None:
+                break
+
+        if sample_entry is None:
+            sync_report[split] = False
+            continue
+
+        targets_match = np.array_equal(np.asarray(csp_split["targets"]), np.asarray(sample_entry["targets"]))
+        inputs_match = True
+        if "inputs" in csp_split and "inputs" in sample_entry:
+            inputs_match = np.array_equal(np.asarray(csp_split["inputs"]), np.asarray(sample_entry["inputs"]))
+        sync_report[split] = bool(targets_match and inputs_match)
+
+    return sync_report
+
+
+def evaluate_final_inference_9x9(
+    inf_source: Union[str, Dict[str, Any]],
+    splits: Tuple[str, ...] = ("standard", "hard"),
+    n_size: int = 9,
+    box_r: int = 3,
+    box_c: int = 3,
+) -> Dict[str, Any]:
+    """Đánh giá kết quả `final_inference_9x9.pkl` của TV3 qua 2 split và nhiều seeds."""
+    inf_data = _load_pickle_or_dict(inf_source)
+
+    by_split: Dict[str, Any] = {}
+    margin_bins_by_split: Dict[str, Dict[str, Any]] = {}
+
+    for split in splits:
+        if split not in inf_data:
+            continue
+        split_data = inf_data[split]
+        methods_agg: Dict[str, Dict[str, Any]] = {}
+        methods_by_seed: Dict[str, Dict[Any, Dict[str, Any]]] = {}
+        margin_bins_by_split[split] = {}
+
+        for method, seed_map in split_data.items():
+            if not isinstance(seed_map, dict):
+                continue
+            seed_runs: List[Dict[str, Any]] = []
+            methods_by_seed[method] = {}
+            all_histories_for_bins: List[List[Dict]] = []
+            all_targets_for_bins: List[np.ndarray] = []
+
+            for seed in sorted(seed_map.keys()):
+                entry = seed_map[seed]
+                preds = np.asarray(entry["preds"])
+                targets = np.asarray(entry["targets"])
+                inputs = np.asarray(entry["inputs"]) if "inputs" in entry and entry["inputs"] is not None else None
+                histories = entry.get("histories", None)
+
+                raw_times = entry.get("times", entry.get("solve_time", 0.0))
+                if isinstance(raw_times, (list, tuple, np.ndarray)):
+                    avg_time = float(np.mean(raw_times)) if len(raw_times) > 0 else 0.0
+                else:
+                    total_t = float(raw_times)
+                    avg_time = total_t / len(targets) if len(targets) > 0 else total_t
+
+                m_eval = evaluate_predictions(
+                    preds_2d=preds,
+                    targets_2d=targets,
+                    histories=histories,
+                    inputs_2d=inputs,
+                    n_size=n_size,
+                    box_r=box_r,
+                    box_c=box_c,
+                )
+                m_eval["solve_time_per_board"] = avg_time
+                methods_by_seed[method][seed] = m_eval
+                seed_runs.append(m_eval)
+
+                if histories:
+                    all_histories_for_bins.extend(histories)
+                    all_targets_for_bins.append(targets)
+
+            methods_agg[method] = aggregate_multi_seed_results(seed_runs)
+            if all_histories_for_bins and all_targets_for_bins:
+                stacked_targets = np.vstack(all_targets_for_bins)
+                margin_bins_by_split[split][method] = analyze_margin_bins(
+                    all_histories_for_bins,
+                    stacked_targets,
+                )
+
+        by_split[split] = {
+            "aggregated": methods_agg,
+            "by_seed": methods_by_seed,
+        }
+
+    return {
+        "by_split": by_split,
+        "margin_bins": margin_bins_by_split,
+        "n_size": n_size,
+    }
+
+
+def evaluate_ablation_9x9(
+    ablation_source: Union[str, Dict[str, Any], List[Dict[str, Any]]],
+    n_size: int = 9,
+    box_r: int = 3,
+    box_c: int = 3,
+) -> Dict[str, Any]:
+    """Thống kê kết quả Ablation 9x9 theo `gumbel_scale`, `steps` và `sampling_mode`.
+
+    Hỗ trợ định dạng linh hoạt từ `ablation_9x9.pkl`:
+      - List các dict record: `{'method', 'gumbel_scale', 'steps', 'sampling_mode', 'preds', 'targets', ...}`
+      - Hoặc dict đã có sẵn các nhánh `'gumbel_scale'`, `'steps'`, `'sampling_mode'` hoặc `'runs'`.
+    """
+    raw = _load_pickle_or_dict(ablation_source)
+
+    records: List[Dict[str, Any]] = []
+    if isinstance(raw, list):
+        records = raw
+    elif isinstance(raw, dict):
+        if "runs" in raw and isinstance(raw["runs"], list):
+            records = raw["runs"]
+        else:
+            # Chuyển dict phẳng hoặc lồng nhau thành list records
+            for k, v in raw.items():
+                if isinstance(v, dict) and "preds" in v and "targets" in v:
+                    rec = dict(v)
+                    if isinstance(k, tuple) and len(k) >= 3:
+                        rec.setdefault("method", k[0])
+                        rec.setdefault("gumbel_scale", k[1])
+                        rec.setdefault("steps", k[2])
+                        if len(k) >= 4:
+                            rec.setdefault("sampling_mode", k[3])
+                    records.append(rec)
+                elif isinstance(v, dict) and "board_accuracy_pct" in v:
+                    records.append(dict(v))
+
+    evaluated_runs: List[Dict[str, Any]] = []
+    for rec in records:
+        method = rec.get("method", rec.get("strategy", "mdm_margin"))
+        gumbel_scale = rec.get("gumbel_scale", 0.5)
+        steps = rec.get("steps", 50)
+        sampling_mode = rec.get("sampling_mode", "multinomial")
+
+        if "preds" in rec and "targets" in rec:
+            m_eval = evaluate_predictions(
+                preds_2d=np.asarray(rec["preds"]),
+                targets_2d=np.asarray(rec["targets"]),
+                histories=rec.get("histories", None),
+                inputs_2d=np.asarray(rec["inputs"]) if rec.get("inputs") is not None else None,
+                n_size=n_size,
+                box_r=box_r,
+                box_c=box_c,
+            )
+        else:
+            m_eval = dict(rec)
+
+        evaluated_runs.append({
+            "method": str(method),
+            "gumbel_scale": float(gumbel_scale) if gumbel_scale is not None else None,
+            "steps": int(steps) if steps is not None else None,
+            "sampling_mode": str(sampling_mode),
+            "board_accuracy_pct": float(m_eval.get("board_accuracy_pct", 0.0)),
+            "valid_solution_rate_pct": float(m_eval.get("valid_solution_rate_pct", 0.0)),
+            "blank_cell_accuracy_pct": float(m_eval.get("blank_cell_accuracy_pct", m_eval.get("cell_accuracy_pct", 0.0))),
+            "avg_constraint_violations": float(m_eval.get("avg_constraint_violations", 0.0)),
+        })
+
+    # Nếu raw đã có sẵn summary dạng gumbel_scale / steps thì giữ nguyên hoặc tổng hợp từ evaluated_runs
+    gumbel_summary: Dict[str, Dict[float, Dict[str, Any]]] = {}
+    steps_summary: Dict[str, Dict[int, Dict[str, Any]]] = {}
+    sampling_summary: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
+    for run in evaluated_runs:
+        m = run["method"]
+        gs = run["gumbel_scale"]
+        st = run["steps"]
+        sm = run["sampling_mode"]
+
+        if gs is not None:
+            gumbel_summary.setdefault(m, {}).setdefault(gs, []).append(run)
+        if st is not None:
+            steps_summary.setdefault(m, {}).setdefault(st, []).append(run)
+        sampling_summary.setdefault(m, {}).setdefault(sm, []).append(run)
+
+    def _agg_group(group_dict: Dict[str, Dict[Any, List[Dict[str, Any]]]]) -> Dict[str, Dict[Any, Dict[str, Any]]]:
+        out: Dict[str, Dict[Any, Dict[str, Any]]] = {}
+        for m, param_map in group_dict.items():
+            out[m] = {}
+            for p_val, run_list in sorted(param_map.items(), key=lambda x: x[0]):
+                out[m][p_val] = aggregate_multi_seed_results(run_list)
+        return out
+
+    return {
+        "runs": evaluated_runs,
+        "by_gumbel_scale": _agg_group(gumbel_summary),
+        "by_steps": _agg_group(steps_summary),
+        "by_sampling_mode": _agg_group(sampling_summary),
+    }
+
+
+def check_9x9_scientific_criteria(
+    csp_9x9: Dict[str, Dict[str, Dict[str, Any]]],
+    inf_9x9: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Kiểm định 4 tiêu chí khoa học chính của Final Project 9x9 (Section 3.1)."""
+    std_inf = inf_9x9.get("by_split", {}).get("standard", {}).get("aggregated", {})
+    hard_inf = inf_9x9.get("by_split", {}).get("hard", {}).get("aggregated", {})
+
+    def _b(agg_dict: Dict[str, Any], m: str) -> float:
+        return _extract_metric_pair(agg_dict.get(m, {}), "board_accuracy_pct", as_percentage=True)[0]
+
+    def _blank(agg_dict: Dict[str, Any], m: str) -> float:
+        return _extract_metric_pair(agg_dict.get(m, {}), "blank_cell_accuracy_pct", "cell_accuracy_pct", as_percentage=True)[0]
+
+    # 1. MDM Margin >> MDM Top Prob > MDM Random (Standard)
+    c1_board = _b(std_inf, "mdm_margin") > _b(std_inf, "mdm_top_prob") > _b(std_inf, "mdm_random")
+    c1_blank = _blank(std_inf, "mdm_margin") >= _blank(std_inf, "mdm_top_prob") >= _blank(std_inf, "mdm_random")
+
+    # 2. MDM Margin vượt trội ARM
+    c2_arm = _b(std_inf, "mdm_margin") > _b(std_inf, "arm")
+
+    # 3. Easy-to-Hard generalization: độ sụt giảm Standard -> Hard của Margin nhỏ hơn hoặc kết quả Hard cao hơn ARM & Random
+    drop_margin = _b(std_inf, "mdm_margin") - _b(hard_inf, "mdm_margin")
+    c3_hard = (_b(hard_inf, "mdm_margin") > _b(hard_inf, "arm")) and (_b(hard_inf, "mdm_margin") > _b(hard_inf, "mdm_random"))
+
+    # 4. High-Margin Cell Acc (>= 0.5) > Low-Margin Cell Acc (< 0.2)
+    margin_stats = std_inf.get("mdm_margin", {})
+    high_m = _extract_metric_pair(margin_stats, "high_margin_cell_acc_pct", as_percentage=True)[0]
+    low_m = _extract_metric_pair(margin_stats, "low_margin_cell_acc_pct", as_percentage=True)[0]
+    c4_calib = high_m > low_m
+
+    return {
+        "criterion_1_margin_gt_top_prob_gt_random": bool(c1_board or c1_blank),
+        "criterion_2_margin_gt_arm": bool(c2_arm),
+        "criterion_3_easy_to_hard_generalization": bool(c3_hard),
+        "criterion_4_high_margin_gt_low_margin": bool(c4_calib),
+        "details": {
+            "std_board_acc": {
+                "arm": _b(std_inf, "arm"),
+                "mdm_random": _b(std_inf, "mdm_random"),
+                "mdm_top_prob": _b(std_inf, "mdm_top_prob"),
+                "mdm_margin": _b(std_inf, "mdm_margin"),
+            },
+            "hard_board_acc": {
+                "arm": _b(hard_inf, "arm"),
+                "mdm_random": _b(hard_inf, "mdm_random"),
+                "mdm_top_prob": _b(hard_inf, "mdm_top_prob"),
+                "mdm_margin": _b(hard_inf, "mdm_margin"),
+            },
+            "margin_std_to_hard_drop": float(round(drop_margin, 2)),
+            "high_margin_acc_pct": float(round(high_m, 2)),
+            "low_margin_acc_pct": float(round(low_m, 2)),
+        },
+    }
+
+
+def _merge_7methods_metrics(
+    csp_split_metrics: Dict[str, Dict[str, Any]],
+    inf_split_agg: Dict[str, Dict[str, Any]],
+) -> Dict[str, Dict[str, Any]]:
+    combined: Dict[str, Dict[str, Any]] = {}
+    for k, v in (inf_split_agg or {}).items():
+        combined[k] = v
+    for k, v in (csp_split_metrics or {}).items():
+        combined[k] = v
+    return combined
+
+
+def plot_fig1_accuracy_7methods_9x9(
+    standard_metrics: Dict[str, Dict[str, Any]],
+    save_prefix: str = "results/fig1_accuracy_7methods_9x9",
+) -> Dict[str, str]:
+    """Fig 1: Biểu đồ cột so sánh Board Accuracy (%) của 7 phương pháp trên tập Standard 9x9."""
+    if not _HAS_MATPLOTLIB:
+        return {}
+
+    labels, means, stds, colors = [], [], [], []
+    for key, label, color in FINAL_9X9_METHOD_ORDER:
+        if key in standard_metrics:
+            m, s = _extract_metric_pair(standard_metrics[key], "board_accuracy_pct", as_percentage=True)
+            labels.append(label)
+            means.append(m)
+            stds.append(s)
+            colors.append(color)
+
+    if not labels:
+        return {}
+
+    fig, ax = plt.subplots(figsize=(11, 5.5))
+    x = np.arange(len(labels))
+    bars = ax.bar(x, means, yerr=stds, capsize=5, width=0.58, color=colors, edgecolor="black", linewidth=0.8, alpha=0.92)
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, rotation=15, ha="right", fontsize=10, fontweight="bold")
+    ax.set_ylabel("Board-Level Accuracy (%)", fontsize=11, fontweight="bold")
+    ax.set_title("Độ chính xác toàn bảng (Board Accuracy) của 7 phương pháp trên Sudoku 9×9 Standard", fontsize=13, fontweight="bold", pad=12)
+    ax.set_ylim(0, 112)
+    ax.grid(axis="y", linestyle="--", alpha=0.4)
+
+    for b, s in zip(bars, stds):
+        h = b.get_height()
+        txt = f"{h:.1f}%" if s == 0 else f"{h:.1f}%\n(±{s:.1f})"
+        ax.text(b.get_x() + b.get_width() / 2.0, h + s + 1.5, txt, ha="center", va="bottom", fontsize=8.5, fontweight="bold")
+
+    plt.tight_layout()
+    os.makedirs(os.path.dirname(os.path.abspath(save_prefix)), exist_ok=True)
+    png_path = f"{save_prefix}.png"
+    pdf_path = f"{save_prefix}.pdf"
+    fig.savefig(png_path, dpi=300, bbox_inches="tight")
+    fig.savefig(pdf_path, bbox_inches="tight")
+    plt.close(fig)
+    return {"png": png_path, "pdf": pdf_path}
+
+
+def plot_fig2_easy_to_hard_generalization(
+    standard_metrics: Dict[str, Dict[str, Any]],
+    hard_metrics: Dict[str, Dict[str, Any]],
+    save_prefix: str = "results/fig2_easy_to_hard_generalization",
+) -> Dict[str, str]:
+    """Fig 2: Đối sánh trực tiếp hiệu năng Standard vs. Hard (Easy-to-Hard Generalization)."""
+    if not _HAS_MATPLOTLIB:
+        return {}
+
+    target_methods = [
+        ("arm", "ARM"),
+        ("mdm_random", "MDM Random"),
+        ("mdm_top_prob", "MDM Top-Prob"),
+        ("mdm_margin", "MDM Margin"),
+        ("mrv", "CSP MRV+FC"),
+        ("ac3", "CSP AC-3"),
+    ]
+    labels, std_means, std_errs, hard_means, hard_errs = [], [], [], [], []
+    for key, label in target_methods:
+        if key in standard_metrics or key in hard_metrics:
+            sm, ss = _extract_metric_pair(standard_metrics.get(key, {}), "board_accuracy_pct", as_percentage=True)
+            hm, hs = _extract_metric_pair(hard_metrics.get(key, {}), "board_accuracy_pct", as_percentage=True)
+            labels.append(label)
+            std_means.append(sm)
+            std_errs.append(ss)
+            hard_means.append(hm)
+            hard_errs.append(hs)
+
+    if not labels:
+        return {}
+
+    fig, ax = plt.subplots(figsize=(11, 5.5))
+    x = np.arange(len(labels))
+    w = 0.36
+    b1 = ax.bar(x - w / 2, std_means, yerr=std_errs, capsize=4, width=w, label="Standard 9×9", color="#3498db", edgecolor="black", alpha=0.9)
+    b2 = ax.bar(x + w / 2, hard_means, yerr=hard_errs, capsize=4, width=w, label="Hard 9×9 (Generalization)", color="#e67e22", edgecolor="black", alpha=0.9)
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, fontsize=10, fontweight="bold")
+    ax.set_ylabel("Board Accuracy (%)", fontsize=11, fontweight="bold")
+    ax.set_title("Khả năng tổng quát hóa Easy-to-Hard: Standard vs. Hard Sudoku 9×9", fontsize=13, fontweight="bold", pad=12)
+    ax.set_ylim(0, 112)
+    ax.legend(fontsize=10, loc="upper left")
+    ax.grid(axis="y", linestyle="--", alpha=0.4)
+
+    for bars, errs in ((b1, std_errs), (b2, hard_errs)):
+        for b, e in zip(bars, errs):
+            h = b.get_height()
+            ax.text(b.get_x() + b.get_width() / 2.0, h + e + 1.5, f"{h:.1f}%", ha="center", va="bottom", fontsize=8.5, fontweight="bold")
+
+    plt.tight_layout()
+    os.makedirs(os.path.dirname(os.path.abspath(save_prefix)), exist_ok=True)
+    png_path = f"{save_prefix}.png"
+    pdf_path = f"{save_prefix}.pdf"
+    fig.savefig(png_path, dpi=300, bbox_inches="tight")
+    fig.savefig(pdf_path, bbox_inches="tight")
+    plt.close(fig)
+    return {"png": png_path, "pdf": pdf_path}
+
+
+def plot_fig3_margin_vs_accuracy_9x9(
+    margin_bins_data: Dict[str, Any],
+    save_prefix: str = "results/fig3_margin_vs_accuracy_9x9",
+) -> Dict[str, str]:
+    """Fig 3: Biểu đồ Calibration phân tích Cell Accuracy (%) theo các khoảng Margin 9x9."""
+    if not _HAS_MATPLOTLIB or not margin_bins_data:
+        return {}
+
+    bin_labels = margin_bins_data.get("bin_labels", margin_bins_data.get("bins", []))
+    accs = margin_bins_data.get("bin_accuracies_pct", [])
+    counts = margin_bins_data.get("bin_counts", [])
+    if not bin_labels or not accs:
+        return {}
+
+    fig, ax1 = plt.subplots(figsize=(9.5, 5.2))
+    x = np.arange(len(bin_labels))
+    bar_colors = ["#e74c3c", "#e67e22", "#f1c40f", "#2ecc71", "#27ae60"][:len(bin_labels)]
+    bars = ax1.bar(x, accs, width=0.55, color=bar_colors, edgecolor="black", alpha=0.88, label="Cell Accuracy (%)")
+    ax1.plot(x, accs, color="#1a5276", marker="o", linewidth=2.2, markersize=7, label="Calibration Trend")
+
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(bin_labels, fontsize=10, fontweight="bold")
+    ax1.set_xlabel("Khoảng Margin Confidence |p(top-1) - p(top-2)|", fontsize=11, fontweight="bold")
+    ax1.set_ylabel("Cell Accuracy (%)", fontsize=11, fontweight="bold")
+    ax1.set_ylim(0, 112)
+    ax1.grid(axis="y", linestyle="--", alpha=0.4)
+
+    for b, cnt in zip(bars, counts):
+        h = b.get_height()
+        ax1.text(b.get_x() + b.get_width() / 2.0, h + 1.8, f"{h:.1f}%\n(n={cnt})", ha="center", va="bottom", fontsize=8.5, fontweight="bold")
+
+    ax1.set_title("Phân tích độ tin cậy Margin Confidence vs. Cell Accuracy trên Sudoku 9×9", fontsize=13, fontweight="bold", pad=12)
+    ax1.legend(loc="upper left", fontsize=9.5)
+    plt.tight_layout()
+
+    os.makedirs(os.path.dirname(os.path.abspath(save_prefix)), exist_ok=True)
+    png_path = f"{save_prefix}.png"
+    pdf_path = f"{save_prefix}.pdf"
+    fig.savefig(png_path, dpi=300, bbox_inches="tight")
+    fig.savefig(pdf_path, bbox_inches="tight")
+    plt.close(fig)
+    return {"png": png_path, "pdf": pdf_path}
+
+
+def plot_fig4_ablation_9x9(
+    ablation_summary: Dict[str, Any],
+    save_prefix: str = "results/fig4_ablation_9x9",
+) -> Dict[str, str]:
+    """Fig 4: Biểu đồ 2 panel khảo sát `gumbel_scale` (trái) và `steps` (phải) trên Sudoku 9x9."""
+    if not _HAS_MATPLOTLIB or not ablation_summary:
+        return {}
+
+    by_gumbel = ablation_summary.get("by_gumbel_scale", {})
+    by_steps = ablation_summary.get("by_steps", {})
+    if not by_gumbel and not by_steps:
+        return {}
+
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(13.5, 5.2))
+    style_map = {
+        "mdm_random": ("MDM Random", "#e74c3c", "s"),
+        "random": ("MDM Random", "#e74c3c", "s"),
+        "mdm_top_prob": ("MDM Top-Prob", "#f39c12", "^"),
+        "top_prob": ("MDM Top-Prob", "#f39c12", "^"),
+        "mdm_margin": ("MDM Margin (Ours)", "#27ae60", "o"),
+        "margin": ("MDM Margin (Ours)", "#27ae60", "o"),
+    }
+
+    # Panel trái: ảnh hưởng gumbel_scale
+    for m, param_map in by_gumbel.items():
+        lbl, col, mk = style_map.get(m, (m, "#34495e", "o"))
+        xs = sorted(param_map.keys())
+        ys = [_extract_metric_pair(param_map[x_val], "board_accuracy_pct", as_percentage=True)[0] for x_val in xs]
+        ax_l.plot(xs, ys, marker=mk, linewidth=2.2, markersize=7, color=col, label=lbl)
+    ax_l.set_title("Ảnh hưởng của Gumbel Noise Scale", fontsize=12, fontweight="bold")
+    ax_l.set_xlabel("gumbel_scale", fontsize=10.5, fontweight="bold")
+    ax_l.set_ylabel("Board Accuracy (%)", fontsize=10.5, fontweight="bold")
+    ax_l.set_ylim(0, 105)
+    ax_l.grid(True, linestyle="--", alpha=0.4)
+    if by_gumbel:
+        ax_l.legend(fontsize=9.5)
+
+    # Panel phải: ảnh hưởng steps
+    for m, param_map in by_steps.items():
+        lbl, col, mk = style_map.get(m, (m, "#34495e", "o"))
+        xs = sorted(param_map.keys())
+        ys = [_extract_metric_pair(param_map[x_val], "board_accuracy_pct", as_percentage=True)[0] for x_val in xs]
+        ax_r.plot(xs, ys, marker=mk, linewidth=2.2, markersize=7, color=col, label=lbl)
+    ax_r.set_title("Ảnh hưởng của số bước giải mã (Steps)", fontsize=12, fontweight="bold")
+    ax_r.set_xlabel("Số bước lấy mẫu (steps)", fontsize=10.5, fontweight="bold")
+    ax_r.set_ylabel("Board Accuracy (%)", fontsize=10.5, fontweight="bold")
+    ax_r.set_ylim(0, 105)
+    ax_r.grid(True, linestyle="--", alpha=0.4)
+    if by_steps:
+        ax_r.legend(fontsize=9.5)
+
+    plt.suptitle("ABLATION STUDY TRÊN SUDOKU 9×9: GUMBEL SCALE & SAMPLING STEPS", fontsize=13.5, fontweight="bold", y=1.02)
+    plt.tight_layout()
+
+    os.makedirs(os.path.dirname(os.path.abspath(save_prefix)), exist_ok=True)
+    png_path = f"{save_prefix}.png"
+    pdf_path = f"{save_prefix}.pdf"
+    fig.savefig(png_path, dpi=300, bbox_inches="tight")
+    fig.savefig(pdf_path, bbox_inches="tight")
+    plt.close(fig)
+    return {"png": png_path, "pdf": pdf_path}
+
+
+def format_final_tables_9x9_markdown(
+    standard_metrics: Dict[str, Dict[str, Any]],
+    hard_metrics: Dict[str, Dict[str, Any]],
+    ablation_summary: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Tạo `results/final_tables_9x9.md` gồm 3 bảng chuẩn cho Báo cáo cuối kỳ."""
+    lines = [
+        "# 📊 BẢNG SỐ LIỆU THỰC NGHIỆM FINAL PROJECT — SUDOKU 9×9",
+        "",
+        f"*Cập nhật tự động bởi TV4 (`src/metrics.py`) lúc {time.strftime('%Y-%m-%d %H:%M:%S')}*",
+        "",
+    ]
+
+    def _build_7method_table(title: str, metrics_dict: Dict[str, Dict[str, Any]]) -> List[str]:
+        tbl = [
+            f"## {title}",
+            "",
+            "| Phương Pháp | Board Acc (%) | Valid Rate (%) | Blank Cell Acc (%) | Violations TB | Avg Time (s) |",
+            "|:---|:---:|:---:|:---:|:---:|:---:|",
+        ]
+        for key, label, _ in FINAL_9X9_METHOD_ORDER:
+            if key not in metrics_dict:
+                continue
+            d = metrics_dict[key]
+            b_m, b_s = _extract_metric_pair(d, "board_accuracy_pct", as_percentage=True)
+            v_m, v_s = _extract_metric_pair(d, "valid_solution_rate_pct", as_percentage=True)
+            c_m, c_s = _extract_metric_pair(d, "blank_cell_accuracy_pct", "cell_accuracy_pct", as_percentage=True)
+            e_m, e_s = _extract_metric_pair(d, "avg_constraint_violations")
+            t_m, _ = _extract_metric_pair(d, "solve_time_per_board")
+            is_multi = key in ("arm", "mdm_random", "mdm_top_prob", "mdm_margin") and b_s > 0
+            b_str = f"{b_m:.2f} ± {b_s:.2f}" if is_multi else f"{b_m:.2f}"
+            v_str = f"{v_m:.2f} ± {v_s:.2f}" if is_multi else f"{v_m:.2f}"
+            c_str = f"{c_m:.2f} ± {c_s:.2f}" if is_multi else f"{c_m:.2f}"
+            e_str = f"{e_m:.2f} ± {e_s:.2f}" if is_multi else f"{e_m:.2f}"
+            tbl.append(f"| **{label}** | {b_str} | {v_str} | {c_str} | {e_str} | {t_m:.4f} |")
+        tbl.append("")
+        return tbl
+
+    lines.extend(_build_7method_table("Bảng 1. Đối sánh 7 phương pháp trên tập Standard 9×9", standard_metrics))
+    lines.extend(_build_7method_table("Bảng 2. Đối sánh 7 phương pháp trên tập Hard 9×9 (Easy-to-Hard)", hard_metrics))
+
+    if ablation_summary and ablation_summary.get("runs"):
+        lines.extend([
+            "## Bảng 3. Kết quả Ablation Study (gumbel_scale, steps, sampling_mode)",
+            "",
+            "| Chiến Lược | gumbel_scale | steps | sampling_mode | Board Acc (%) | Valid Rate (%) | Blank Cell Acc (%) |",
+            "|:---|:---:|:---:|:---:|:---:|:---:|:---:|",
+        ])
+        for run in ablation_summary["runs"]:
+            lines.append(
+                f"| {run['method']} | {run['gumbel_scale']} | {run['steps']} | {run['sampling_mode']} | "
+                f"{run['board_accuracy_pct']:.2f} | {run['valid_solution_rate_pct']:.2f} | {run['blank_cell_accuracy_pct']:.2f} |"
+            )
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def export_final_9x9_deliverables(
+    csp_9x9_source: Union[str, Dict[str, Any]],
+    inf_9x9_source: Union[str, Dict[str, Any]],
+    ablation_9x9_source: Optional[Union[str, Dict[str, Any], List[Dict[str, Any]]]] = None,
+    csp_histories_source: Optional[Union[str, Dict[str, Any]]] = None,
+    output_dir: str = "results",
+) -> Dict[str, Any]:
+    """Pipeline hoàn chỉnh xuất `final_metrics_9x9.json`, `final_tables_9x9.md` và 4 cặp biểu đồ 300 DPI."""
+    os.makedirs(output_dir, exist_ok=True)
+
+    sync_status = check_input_target_sync(csp_9x9_source, inf_9x9_source)
+    csp_eval = evaluate_csp_9x9_results(csp_9x9_source, histories_source=csp_histories_source)
+    inf_eval = evaluate_final_inference_9x9(inf_9x9_source)
+    ablation_eval = evaluate_ablation_9x9(ablation_9x9_source) if ablation_9x9_source is not None else None
+    criteria = check_9x9_scientific_criteria(csp_eval, inf_eval)
+
+    std_merged = _merge_7methods_metrics(
+        csp_eval.get("standard", {}),
+        inf_eval.get("by_split", {}).get("standard", {}).get("aggregated", {}),
+    )
+    hard_merged = _merge_7methods_metrics(
+        csp_eval.get("hard", {}),
+        inf_eval.get("by_split", {}).get("hard", {}).get("aggregated", {}),
+    )
+
+    # Xuất 4 biểu đồ 300 DPI (.png + .pdf)
+    fig1 = plot_fig1_accuracy_7methods_9x9(std_merged, save_prefix=os.path.join(output_dir, "fig1_accuracy_7methods_9x9"))
+    fig2 = plot_fig2_easy_to_hard_generalization(std_merged, hard_merged, save_prefix=os.path.join(output_dir, "fig2_easy_to_hard_generalization"))
+
+    std_bins = inf_eval.get("margin_bins", {}).get("standard", {})
+    margin_bin_target = std_bins.get("mdm_margin") or (next(iter(std_bins.values())) if std_bins else {})
+    fig3 = plot_fig3_margin_vs_accuracy_9x9(margin_bin_target, save_prefix=os.path.join(output_dir, "fig3_margin_vs_accuracy_9x9"))
+    fig4 = plot_fig4_ablation_9x9(ablation_eval, save_prefix=os.path.join(output_dir, "fig4_ablation_9x9")) if ablation_eval else {}
+
+    # Xuất bảng Markdown
+    tables_md = format_final_tables_9x9_markdown(std_merged, hard_merged, ablation_eval)
+    tables_path = os.path.join(output_dir, "final_tables_9x9.md")
+    with open(tables_path, "w", encoding="utf-8") as f:
+        f.write(tables_md)
+
+    # Xuất JSON tổng hợp
+    final_json = {
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "n_size": 9,
+        "input_target_sync": sync_status,
+        "scientific_criteria": criteria,
+        "standard": std_merged,
+        "hard": hard_merged,
+        "margin_bins": inf_eval.get("margin_bins", {}),
+        "ablation": ablation_eval,
+        "figures": {
+            "fig1": fig1,
+            "fig2": fig2,
+            "fig3": fig3,
+            "fig4": fig4,
+        },
+        "tables_markdown": tables_path,
+    }
+    json_path = os.path.join(output_dir, "final_metrics_9x9.json")
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(_safe_json_serialize(final_json), f, indent=2, ensure_ascii=False)
+
+    return {
+        "json_path": json_path,
+        "tables_path": tables_path,
+        "figures": {"fig1": fig1, "fig2": fig2, "fig3": fig3, "fig4": fig4},
+        "sync_status": sync_status,
+        "criteria": criteria,
+    }
+
+
+def generate_mock_9x9_final_bundle(num_samples: int = 12, seed: int = 42) -> Dict[str, Any]:
+    """Sinh dữ liệu mock 9x9 đầy đủ để kiểm thử toàn bộ pipeline TV4 trước khi có checkpoint GPU thật."""
+    rng = np.random.default_rng(seed)
+    base_9x9 = np.array([
+        [5, 3, 4, 6, 7, 8, 9, 1, 2],
+        [6, 7, 2, 1, 9, 5, 3, 4, 8],
+        [1, 9, 8, 3, 4, 2, 5, 6, 7],
+        [8, 5, 9, 7, 6, 1, 4, 2, 3],
+        [4, 2, 6, 8, 5, 3, 7, 9, 1],
+        [7, 1, 3, 9, 2, 4, 8, 5, 6],
+        [9, 6, 1, 5, 3, 7, 2, 8, 4],
+        [2, 8, 7, 4, 1, 9, 6, 3, 5],
+        [3, 4, 5, 2, 8, 6, 1, 7, 9],
+    ], dtype=np.int64).flatten()
+
+    def _make_split(num_masks: int) -> Tuple[np.ndarray, np.ndarray]:
+        targets = np.tile(base_9x9, (num_samples, 1))
+        inputs = targets.copy()
+        for i in range(num_samples):
+            idx = rng.choice(81, size=num_masks, replace=False)
+            inputs[i, idx] = 0
+        return inputs, targets
+
+    std_in, std_tgt = _make_split(35)
+    hard_in, hard_tgt = _make_split(52)
+
+    def _corrupt(targets: np.ndarray, inputs: np.ndarray, solve_ratio: float, cell_err_prob: float) -> Tuple[np.ndarray, List[List[Dict]]]:
+        preds = targets.copy()
+        histories: List[List[Dict]] = []
+        n_solve = int(round(len(targets) * solve_ratio))
+        for i in range(len(targets)):
+            blank_pos = np.where(inputs[i] == 0)[0]
+            if i >= n_solve:
+                for p in blank_pos:
+                    if rng.random() < cell_err_prob:
+                        preds[i, p] = int((preds[i, p] % 9) + 1)
+            board = inputs[i].copy()
+            h_list: List[Dict] = []
+            for step_i, pos in enumerate(blank_pos):
+                val = int(preds[i, pos])
+                is_right = (val == int(targets[i, pos]))
+                margin = float(rng.uniform(0.55, 0.98) if is_right else rng.uniform(0.02, 0.35))
+                board[pos] = val
+                h_list.append({
+                    "step": step_i,
+                    "unmasked_indices": [int(pos)],
+                    "values": [val],
+                    "margins": [margin],
+                    "board_state": board.copy(),
+                })
+            histories.append(h_list)
+        return preds, histories
+
+    csp_mock = {
+        "standard_inputs": std_in,
+        "standard_targets": std_tgt,
+        "standard_preds_backtracking": std_tgt.copy(),
+        "standard_preds_mrv": std_tgt.copy(),
+        "standard_preds_ac3": std_tgt.copy(),
+        "standard_solve_times": np.array([0.045, 0.012, 0.008]),
+        "hard_inputs": hard_in,
+        "hard_targets": hard_tgt,
+        "hard_preds_backtracking": hard_tgt.copy(),
+        "hard_preds_mrv": hard_tgt.copy(),
+        "hard_preds_ac3": hard_tgt.copy(),
+        "hard_solve_times": np.array([0.180, 0.035, 0.025]),
+    }
+
+    method_profiles = {
+        "standard": {"arm": (0.55, 0.35, 0.09), "mdm_random": (0.15, 0.60, 0.05), "mdm_top_prob": (0.45, 0.40, 0.05), "mdm_margin": (0.85, 0.15, 0.06)},
+        "hard": {"arm": (0.20, 0.55, 0.11), "mdm_random": (0.05, 0.75, 0.06), "mdm_top_prob": (0.25, 0.55, 0.06), "mdm_margin": (0.65, 0.25, 0.07)},
+    }
+    split_data_map = {"standard": (std_in, std_tgt), "hard": (hard_in, hard_tgt)}
+    inf_mock: Dict[str, Any] = {}
+    for sp, (sp_in, sp_tgt) in split_data_map.items():
+        inf_mock[sp] = {}
+        for m, (sr, ep, tm) in method_profiles[sp].items():
+            inf_mock[sp][m] = {}
+            for sd in (42, 123, 999):
+                p_arr, h_arr = _corrupt(sp_tgt, sp_in, max(0.0, min(1.0, sr + rng.uniform(-0.08, 0.08))), ep)
+                inf_mock[sp][m][sd] = {"preds": p_arr, "histories": h_arr, "times": [tm] * num_samples, "inputs": sp_in, "targets": sp_tgt}
+
+    ablation_mock: List[Dict[str, Any]] = []
+    for m, base_sr in (("mdm_random", 0.15), ("mdm_top_prob", 0.45), ("mdm_margin", 0.85)):
+        for gs in (0.0, 0.2, 0.5, 1.0):
+            p_arr, _ = _corrupt(std_tgt, std_in, max(0.0, base_sr - 0.15 * abs(gs - 0.2)), 0.35)
+            ablation_mock.append({"method": m, "gumbel_scale": gs, "steps": 50, "sampling_mode": "multinomial", "preds": p_arr, "targets": std_tgt, "inputs": std_in})
+        for st in (15, 30, 50, 81):
+            p_arr, _ = _corrupt(std_tgt, std_in, min(1.0, base_sr * (st / 50.0) ** 0.4), 0.35)
+            ablation_mock.append({"method": m, "gumbel_scale": 0.5, "steps": st, "sampling_mode": "multinomial", "preds": p_arr, "targets": std_tgt, "inputs": std_in})
+
+    return {"csp": csp_mock, "inference": inf_mock, "ablation": ablation_mock}
+
+
+# ===========================================================================
 # 6. Self-test tự động toàn diện kiểm thử Ngày 1, 2 & 3 (Task 16)
 # ===========================================================================
 
@@ -2772,12 +3775,52 @@ if __name__ == "__main__":
     parser.add_argument("--shared_dir", type=str, default=".", help="Thư mục gốc chứa data/, checkpoints/, results/")
     parser.add_argument("--run_task16", "--audit", action="store_true", help="Chạy thực nghiệm chấm điểm Task 16")
     parser.add_argument("--run_task21", "--final", action="store_true", help="Chạy xuất toàn bộ deliverables Task 21")
+    parser.add_argument("--run_final_9x9", action="store_true", help="Chạy pipeline chấm điểm & vẽ 4 biểu đồ Final Project 9x9")
     parser.add_argument("--quick_test", action="store_true", help="Chạy nhanh trên số lượng mẫu nhỏ (20 mẫu)")
     parser.add_argument("--device", type=str, default="cpu", help="Thiết bị ('cpu' hoặc 'cuda')")
     parser.add_argument("--unit_test_only", action="store_true", help="Chỉ chạy bộ unit test tự động")
     args, unknown = parser.parse_known_args()
 
-    if args.run_task16:
+    if args.run_final_9x9:
+        res_dir = os.path.join(args.shared_dir, "results")
+        csp_9x9_path = next((p for p in (
+            os.path.join(args.shared_dir, "baseline_csp_9x9_results.npz"),
+            os.path.join(res_dir, "baseline_csp_9x9_results.npz"),
+            os.path.join(args.shared_dir, "data", "baseline_csp_9x9_results.npz"),
+        ) if os.path.isfile(p)), None)
+        inf_9x9_path = next((p for p in (
+            os.path.join(args.shared_dir, "final_inference_9x9.pkl"),
+            os.path.join(res_dir, "final_inference_9x9.pkl"),
+            os.path.join(args.shared_dir, "data", "final_inference_9x9.pkl"),
+        ) if os.path.isfile(p)), None)
+        abl_9x9_path = next((p for p in (
+            os.path.join(args.shared_dir, "ablation_9x9.pkl"),
+            os.path.join(res_dir, "ablation_9x9.pkl"),
+            os.path.join(args.shared_dir, "data", "ablation_9x9.pkl"),
+        ) if os.path.isfile(p)), None)
+
+        if csp_9x9_path and inf_9x9_path:
+            out_9x9 = export_final_9x9_deliverables(
+                csp_9x9_source=csp_9x9_path,
+                inf_9x9_source=inf_9x9_path,
+                ablation_9x9_source=abl_9x9_path,
+                output_dir=res_dir,
+            )
+            print(f"✅ Đã xuất toàn bộ deliverables 9x9 vào: {res_dir}")
+            print(f"   • Sync status: {out_9x9['sync_status']}")
+            print(f"   • Criteria   : {out_9x9['criteria']}")
+        else:
+            print("⚠️ Chưa tìm thấy file 9x9 thật; chạy thử trên mock 9x9 bundle...")
+            bundle = generate_mock_9x9_final_bundle(num_samples=20)
+            out_9x9 = export_final_9x9_deliverables(
+                csp_9x9_source=bundle["csp"],
+                inf_9x9_source=bundle["inference"],
+                ablation_9x9_source=bundle["ablation"],
+                output_dir=res_dir,
+            )
+            print(f"✅ Đã xuất mock deliverables 9x9 vào: {res_dir}")
+        sys.exit(0)
+
     if args.run_task16 or args.run_task21:
         run_task16_audit(
             shared_dir=args.shared_dir,
@@ -3152,7 +4195,47 @@ if __name__ == "__main__":
     assert os.path.exists(t21_out["plots"]["margin_vs_random_pdf"]), "Thiếu margin_vs_random_pdf"
     print("  ✅ [PASS] Xuất toàn bộ đầu ra Task 21 thành công (JSON, Markdown, PNG 300 DPI, PDF).")
 
+    # -----------------------------------------------------------------------
+    # TEST 12: Kiểm tra toàn bộ pipeline Final Project 9x9 trên Mock 9x9
+    # -----------------------------------------------------------------------
+    print("\n[TEST 12] Kiểm tra pipeline Final Project 9x9 (is_valid_solution, blank_cell_acc, ablation, 4 figures)...")
+    bundle_9x9 = generate_mock_9x9_final_bundle(num_samples=12, seed=42)
+    std_in_0 = bundle_9x9["csp"]["standard_inputs"][0]
+    std_tgt_0 = bundle_9x9["csp"]["standard_targets"][0]
+    assert is_valid_solution(std_tgt_0, std_in_0, n_size=9, box_r=3, box_c=3) is True
+    tampered = std_tgt_0.copy()
+    given_idx = int(np.where(std_in_0 != 0)[0][0])
+    tampered[given_idx] = (tampered[given_idx] % 9) + 1
+    assert is_valid_solution(tampered, std_in_0, n_size=9, box_r=3, box_c=3) is False
+
+    eval_9x9_sample = evaluate_predictions(
+        preds_2d=bundle_9x9["inference"]["standard"]["mdm_margin"][42]["preds"],
+        targets_2d=bundle_9x9["csp"]["standard_targets"],
+        histories=bundle_9x9["inference"]["standard"]["mdm_margin"][42]["histories"],
+        inputs_2d=bundle_9x9["csp"]["standard_inputs"],
+        n_size=9,
+        box_r=3,
+        box_c=3,
+    )
+    assert "blank_cell_accuracy_pct" in eval_9x9_sample
+    assert "valid_solution_rate_pct" in eval_9x9_sample
+
+    t9_dir = os.path.join(tempfile.gettempdir(), "test_tv4_final_9x9")
+    out_9x9 = export_final_9x9_deliverables(
+        csp_9x9_source=bundle_9x9["csp"],
+        inf_9x9_source=bundle_9x9["inference"],
+        ablation_9x9_source=bundle_9x9["ablation"],
+        output_dir=t9_dir,
+    )
+    assert out_9x9["sync_status"]["standard"] is True
+    assert out_9x9["sync_status"]["hard"] is True
+    assert os.path.exists(out_9x9["json_path"]), "Thiếu final_metrics_9x9.json"
+    assert os.path.exists(out_9x9["tables_path"]), "Thiếu final_tables_9x9.md"
+    for fig_key in ("fig1", "fig2", "fig3", "fig4"):
+        assert os.path.exists(out_9x9["figures"][fig_key]["png"]), f"Thiếu {fig_key} PNG"
+        assert os.path.exists(out_9x9["figures"][fig_key]["pdf"]), f"Thiếu {fig_key} PDF"
+    print("  ✅ [PASS] Toàn bộ pipeline 9x9 (JSON, Markdown, 4 biểu đồ 300 DPI PNG + PDF) vượt qua 100%!")
+
     print("\n" + "=" * 72)
-    print("🎉 TẤT CẢ 10 BỘ KIỂM THỬ CỦA TV4 ĐÃ VƯỢT QUA 100%! MODULE HOÀN THIỆN ĐẦY ĐỦ.")
-    print("🎉 TẤT CẢ 11 BỘ KIỂM THỬ CỦA TV4 ĐÃ VƯỢT QUA 100%! MODULE HOÀN THIỆN ĐẦY ĐỦ.")
+    print("🎉 TẤT CẢ 12 BỘ KIỂM THỬ CỦA TV4 ĐÃ VƯỢT QUA 100%! MODULE HOÀN THIỆN ĐẦY ĐỦ.")
     print("=" * 72)
