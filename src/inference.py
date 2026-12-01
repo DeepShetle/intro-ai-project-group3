@@ -115,6 +115,7 @@ def adaptive_decode(
     steps: int = 50,
     gumbel_scale: float = 0.5,
     device: str = "cpu",
+    sampling_mode: str = "argmax",
 ) -> Tuple[np.ndarray, List[Dict]]:
     """Giải mã thích ứng bảng Sudoku bằng Masked Diffusion Model (MDM).
 
@@ -129,7 +130,8 @@ def adaptive_decode(
              + 'random'   : rand()
              + 'top_prob' : top1_prob + gumbel_noise
              + 'margin'   : (top1_prob - top2_prob) + gumbel_noise
-         - Chọn K ô có điểm cao nhất, cập nhật giá trị dự đoán vào x_t.
+         - Chọn K ô có điểm cao nhất, lấy giá trị dự đoán theo sampling_mode
+           ('argmax' hoặc 'multinomial') và cập nhật vào x_t.
          - Ghi nhận vào step_history với đúng 5 khóa chuẩn của Data Contract.
 
     Parameters
@@ -146,6 +148,8 @@ def adaptive_decode(
         Hệ số nhiễu Gumbel (mặc định 0.5 theo Phụ lục D.2 của paper).
     device : str
         Thiết bị thực thi ('cpu' hoặc 'cuda').
+    sampling_mode : str
+        Chế độ lấy mẫu token tại các ô được chọn: 'argmax' hoặc 'multinomial'.
 
     Returns
     -------
@@ -159,6 +163,12 @@ def adaptive_decode(
           - 'margins'         : List[float] (raw margins trước khi cộng Gumbel)
           - 'board_state'     : np.ndarray shape (L,)
     """
+    if sampling_mode not in ("argmax", "multinomial"):
+        raise ValueError(
+            f"sampling_mode không hợp lệ: '{sampling_mode}'. "
+            f"Chỉ hỗ trợ 'argmax' hoặc 'multinomial'."
+        )
+
     model.eval()
     model = model.to(device)
 
@@ -233,7 +243,11 @@ def adaptive_decode(
         # 6. Chọn K vị trí có score cao nhất trong mask_positions
         topk_rel_indices = torch.topk(scores, k=k).indices
         chosen_indices = mask_positions[topk_rel_indices]
-        chosen_values = pred_tokens[chosen_indices]
+        if sampling_mode == "multinomial":
+            # Bước b của paper ICML 2025: x_s^i ~ p_theta(x^i | x_t)
+            chosen_values = torch.multinomial(probs[chosen_indices], num_samples=1).squeeze(-1)
+        else:
+            chosen_values = pred_tokens[chosen_indices]
         # Chú ý: lưu raw_margins (trước khi cộng nhiễu Gumbel) theo Hợp đồng Dữ liệu
         chosen_margins = raw_margins[chosen_indices]
 
@@ -253,6 +267,86 @@ def adaptive_decode(
     return pred_board_1d, step_history
 
 
+@torch.no_grad()
+def arm_decode(
+    model: nn.Module,
+    quiz_1d: np.ndarray,
+    device: str = "cpu",
+    sampling_mode: str = "argmax",
+) -> Tuple[np.ndarray, List[Dict]]:
+    """Giải mã tuần tự từ trái sang phải cho mô hình Autoregressive (TinyARM).
+
+    Duyệt từng vị trí pos từ 0 -> L-1. Bỏ qua các ô đã có sẵn giá trị (!= 0).
+    Với mỗi ô đang bị che (0 = [MASK]), chạy model lấy phân phối xác suất tại pos,
+    chọn giá trị theo sampling_mode ('argmax' hoặc 'multinomial') và ghi nhận
+    vào step_history theo đúng chuẩn Data Contract 5 khóa.
+
+    Parameters
+    ----------
+    model : nn.Module
+        Mô hình TinyARM (hoặc DummyMDM để test).
+    quiz_1d : np.ndarray, shape (L,), dtype int64
+        Bảng đề 1D (0 = [MASK], 1..N = giá trị đã cho).
+    device : str
+        Thiết bị thực thi ('cpu' hoặc 'cuda').
+    sampling_mode : str
+        Chế độ lấy mẫu: 'argmax' hoặc 'multinomial'.
+
+    Returns
+    -------
+    pred_board_1d : np.ndarray, shape (L,), dtype int64
+        Bảng kết quả sau khi giải xong (không còn ô 0).
+    step_history : List[Dict]
+        Lịch sử từng bước giải chuẩn 5 khóa.
+    """
+    if sampling_mode not in ("argmax", "multinomial"):
+        raise ValueError(
+            f"sampling_mode không hợp lệ: '{sampling_mode}'. "
+            f"Chỉ hỗ trợ 'argmax' hoặc 'multinomial'."
+        )
+
+    model.eval()
+    model = model.to(device)
+
+    x_t = torch.tensor(quiz_1d, dtype=torch.long, device=device).unsqueeze(0)  # shape (1, L)
+    seq_len = int(x_t.shape[1])
+    n_size = int(np.sqrt(seq_len))
+    step_history: List[Dict] = []
+
+    for pos in range(seq_len):
+        if x_t[0, pos].item() != 0:
+            continue
+
+        logits = model(x_t)[0].clone()  # shape (L, vocab_size)
+        logits[:, 0] = -1e9
+        if logits.shape[-1] > n_size + 1:
+            logits[:, n_size + 1:] = -1e9
+
+        probs = torch.softmax(logits, dim=-1)
+        pos_probs = probs[pos]
+
+        top2_vals, top2_idx = torch.topk(pos_probs, k=2, dim=-1)
+        raw_margin = float((top2_vals[0] - top2_vals[1]).item())
+
+        if sampling_mode == "multinomial":
+            val = int(torch.multinomial(pos_probs, num_samples=1).item())
+        else:
+            val = int(top2_idx[0].item())
+
+        x_t[0, pos] = val
+
+        step_history.append({
+            "step": int(len(step_history) + 1),
+            "unmasked_indices": [int(pos)],
+            "values": [int(val)],
+            "margins": [round(float(raw_margin), 4)],
+            "board_state": x_t[0].cpu().numpy().copy().astype(np.int64),
+        })
+
+    pred_board_1d = x_t[0].cpu().numpy().astype(np.int64)
+    return pred_board_1d, step_history
+
+
 def run_inference_on_dataset(
     model: nn.Module,
     quizzes_2d: np.ndarray,
@@ -260,6 +354,7 @@ def run_inference_on_dataset(
     steps: int = 50,
     gumbel_scale: float = 0.5,
     device: str = "cpu",
+    sampling_mode: str = "argmax",
 ) -> Tuple[np.ndarray, List[List[Dict]]]:
     """Chạy suy luận adaptive decoding trên một tập đề bài Sudoku (Batch/Dataset).
 
@@ -300,6 +395,7 @@ def run_inference_on_dataset(
             steps=steps,
             gumbel_scale=gumbel_scale,
             device=device,
+            sampling_mode=sampling_mode,
         )
         preds_list.append(pred_1d)
         all_histories.append(history)
@@ -740,6 +836,51 @@ if __name__ == "__main__":
         assert not np.any(pred_4x4 == 0), "4x4 vẫn còn ô 0!"
         assert validate_step_history(hist_4x4, seq_len=16), "step_history 4x4 không hợp lệ!"
         print(f"  [OK] Sudoku 4x4 giải mã thành công trong {len(hist_4x4)} bước.")
+
+        # 6. Kiểm thử Task #4 trên lưới 9x9 (seq_len=81, vocab_size=10):
+        #    adaptive_decode(..., sampling_mode="multinomial") & arm_decode(...)
+        print("\n[BƯỚC 6] Kiểm thử Task #4 (9x9, L=81): multinomial sampling & arm_decode...")
+        model_9x9 = DummyMDM(vocab_size=10)
+        rng = np.random.default_rng(42)
+        quiz_9x9 = rng.integers(1, 10, size=81, dtype=np.int64)
+        mask_idx_9x9 = rng.choice(81, size=45, replace=False)
+        quiz_9x9[mask_idx_9x9] = 0
+        expected_masks_9x9 = int(np.sum(quiz_9x9 == 0))
+        print(f"  - Tạo quiz_1d 9x9 giả lập: shape={quiz_9x9.shape}, dtype={quiz_9x9.dtype}, số ô 0={expected_masks_9x9}")
+
+        # 6a. Test adaptive_decode với sampling_mode="multinomial"
+        pred_multi, hist_multi = adaptive_decode(
+            model=model_9x9,
+            quiz_1d=quiz_9x9,
+            strategy="margin",
+            steps=50,
+            gumbel_scale=0.5,
+            device="cpu",
+            sampling_mode="multinomial",
+        )
+        assert pred_multi.shape == (81,), f"pred_multi shape sai: {pred_multi.shape}"
+        assert pred_multi.dtype == np.int64, f"pred_multi dtype sai: {pred_multi.dtype}"
+        assert not np.any(pred_multi == 0), "adaptive_decode(multinomial) vẫn còn ô 0!"
+        assert validate_step_history(hist_multi, seq_len=81), "hist_multi không hợp lệ!"
+        assert sum(len(s["unmasked_indices"]) for s in hist_multi) == expected_masks_9x9
+        print(f"  [OK] adaptive_decode(strategy='margin', sampling_mode='multinomial') PASS ({len(hist_multi)} bước).")
+
+        # 6b. Test arm_decode (argmax & multinomial)
+        for arm_mode in ("argmax", "multinomial"):
+            pred_arm, hist_arm = arm_decode(
+                model=model_9x9,
+                quiz_1d=quiz_9x9,
+                device="cpu",
+                sampling_mode=arm_mode,
+            )
+            assert pred_arm.shape == (81,), f"pred_arm ({arm_mode}) shape sai: {pred_arm.shape}"
+            assert pred_arm.dtype == np.int64, f"pred_arm ({arm_mode}) dtype sai: {pred_arm.dtype}"
+            assert not np.any(pred_arm == 0), f"arm_decode({arm_mode}) vẫn còn ô 0!"
+            assert validate_step_history(hist_arm, seq_len=81), f"hist_arm ({arm_mode}) không hợp lệ!"
+            assert len(hist_arm) == expected_masks_9x9, (
+                f"arm_decode phải giải đúng {expected_masks_9x9} bước, nhận {len(hist_arm)}"
+            )
+            print(f"  [OK] arm_decode(sampling_mode='{arm_mode}') PASS ({len(hist_arm)} bước).")
 
         print("\n" + "=" * 70)
         print("TẤT CẢ UNIT TESTS CỦA TV3 ĐÃ PASS 100%!")
