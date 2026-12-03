@@ -8,6 +8,7 @@ TV5 chỉ tạo khung chữ ký hàm theo Data Contract, KHÔNG viết logic bê
 from collections import deque
 from typing import Dict, List, Set, Tuple
 import numpy as np
+import time
 
 
 def load_pilot_data(npz_path: str, split: str = "all"):
@@ -99,6 +100,8 @@ def solve_csp(
     quiz_1d: np.ndarray,
     method: str = "mrv",
     n_size: int = 6,
+    max_steps: int = 20000,
+    timeout: float = 2.0,
 ) -> Tuple[np.ndarray, List[Dict]]:
     """Giải một bảng Sudoku bằng thuật toán CSP cổ điển.
 
@@ -175,7 +178,14 @@ def solve_csp(
             return None, []
         return best_idx, sorted(list(domains[best_idx]))
 
+    start_time = time.perf_counter()
+    aborted = [False]
+
     def backtrack() -> bool:
+        if aborted[0] or step_counter[0] >= max_steps or (time.perf_counter() - start_time) >= timeout:
+            aborted[0] = True
+            return False
+
         idx, candidates = select_variable()
 
         # Không còn ô trống nào -> Đã tìm ra lời giải hợp lệ
@@ -186,6 +196,10 @@ def solve_csp(
             return False
 
         for val in candidates:
+            if aborted[0] or step_counter[0] >= max_steps or (time.perf_counter() - start_time) >= timeout:
+                aborted[0] = True
+                return False
+
             # Lưu lại trạng thái domains để khôi phục khi quay lui
             saved_domains = {k: v.copy() for k, v in domains.items()}
 
@@ -221,6 +235,9 @@ def solve_csp(
             # Quay lui (backtrack) nếu bế tắc
             board[idx] = 0
             domains.update(saved_domains)
+
+            if aborted[0]:
+                return False
 
         return False
 
