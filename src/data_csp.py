@@ -99,7 +99,7 @@ def _ac3(
 def solve_csp(
     quiz_1d: np.ndarray,
     method: str = "mrv",
-    n_size: int = 6,
+    n_size: int = 9,
     max_steps: int = 20000,
     timeout: float = 2.0,
 ) -> Tuple[np.ndarray, List[Dict]]:
@@ -148,10 +148,22 @@ def solve_csp(
             for neigh in neighbors_map[i]:
                 domains[neigh].discard(val)
 
-    # Nếu chạy AC-3 thuần: Thực hiện Arc Consistency trên toàn bảng trước khi tìm kiếm
+    # Nếu chạy AC-3 thuần: Chỉ lan truyền ràng buộc, điền các ô chắc chắn và trả về ngay (không backtrack)
     if method == "ac3":
-        if not _ac3(domains, neighbors_map):
-            return board, step_history
+        if _ac3(domains, neighbors_map):
+            for i in range(seq_len):
+                if board[i] == 0 and len(domains[i]) == 1:
+                    val = next(iter(domains[i]))
+                    board[i] = val
+                    step_counter[0] += 1
+                    step_history.append({
+                        "step": int(step_counter[0]),
+                        "unmasked_indices": [int(i)],
+                        "values": [int(val)],
+                        "margins": [1.0],
+                        "board_state": board.copy(),
+                    })
+        return board, step_history
 
     def select_variable():
         """Chọn biến tiếp theo cần gán."""
@@ -217,17 +229,12 @@ def solve_csp(
             })
 
             consistent = True
-            if method == "ac3":
-                # Đẩy các cung liên quan đến ô vừa gán vào hàng đợi để lan truyền ràng buộc
-                arc_queue = deque([(neigh, idx) for neigh in neighbors_map[idx]])
-                consistent = _ac3(domains, neighbors_map, arc_queue)
-            else:
-                # Forward Checking cơ bản: Loại bỏ giá trị val khỏi miền giá trị các ô hàng xóm
-                for neigh in neighbors_map[idx]:
-                    domains[neigh].discard(val)
-                    if len(domains[neigh]) == 0 and board[neigh] == 0:
-                        consistent = False
-                        break
+            # Forward Checking cơ bản: Loại bỏ giá trị val khỏi miền giá trị các ô hàng xóm
+            for neigh in neighbors_map[idx]:
+                domains[neigh].discard(val)
+                if len(domains[neigh]) == 0 and board[neigh] == 0:
+                    consistent = False
+                    break
 
             if consistent and backtrack():
                 return True
