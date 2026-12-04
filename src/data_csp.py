@@ -8,26 +8,20 @@ TV5 chỉ tạo khung chữ ký hàm theo Data Contract, KHÔNG viết logic bê
 from collections import deque
 from typing import Dict, List, Set, Tuple
 import numpy as np
+import time
 
 
-def load_pilot_data(npz_path: str) -> Tuple[np.ndarray, np.ndarray]:
-    """Đọc file .npz chứa dữ liệu Sudoku pilot.
-
-    Parameters
-    ----------
-    npz_path : str
-        Đường dẫn tới file .npz chứa 'quizzes' và 'solutions'.
-
-    Returns
-    -------
-    quizzes : np.ndarray, shape (N, L), dtype int64
-        Mảng các bảng đề (0 = [MASK]).
-    solutions : np.ndarray, shape (N, L), dtype int64
-        Mảng các bảng đáp án tương ứng.
-    """
+def load_pilot_data(npz_path: str, split: str = "all"):
+    """Đọc file .npz (hỗ trợ cả Pilot 6x6 và Final 9x9)."""
     data = np.load(npz_path)
-    quizzes = data['quizzes'].astype(np.int64)
-    solutions = data['solutions'].astype(np.int64)
+    if "quizzes" in data and "solutions" in data:
+        return data["quizzes"].astype(np.int64), data["solutions"].astype(np.int64)
+    if split == "train":
+        return data["train_quizzes"].astype(np.int64), data["train_solutions"].astype(np.int64)
+    if split == "val":
+        return data["val_quizzes"].astype(np.int64), data["val_solutions"].astype(np.int64)
+    quizzes = np.concatenate([data["train_quizzes"], data["val_quizzes"]], axis=0).astype(np.int64)
+    solutions = np.concatenate([data["train_solutions"], data["val_solutions"]], axis=0).astype(np.int64)
     return quizzes, solutions
 
 
@@ -105,7 +99,9 @@ def _ac3(
 def solve_csp(
     quiz_1d: np.ndarray,
     method: str = "mrv",
-    n_size: int = 6,
+    n_size: int = 9,
+    max_steps: int = 20000,
+    timeout: float = 2.0,
 ) -> Tuple[np.ndarray, List[Dict]]:
     """Giải một bảng Sudoku bằng thuật toán CSP cổ điển.
 
@@ -152,10 +148,22 @@ def solve_csp(
             for neigh in neighbors_map[i]:
                 domains[neigh].discard(val)
 
-    # Nếu chạy AC-3 thuần: Thực hiện Arc Consistency trên toàn bảng trước khi tìm kiếm
+    # Nếu chạy AC-3 thuần: Chỉ lan truyền ràng buộc, điền các ô chắc chắn và trả về ngay (không backtrack)
     if method == "ac3":
-        if not _ac3(domains, neighbors_map):
-            return board, step_history
+        if _ac3(domains, neighbors_map):
+            for i in range(seq_len):
+                if board[i] == 0 and len(domains[i]) == 1:
+                    val = next(iter(domains[i]))
+                    board[i] = val
+                    step_counter[0] += 1
+                    step_history.append({
+                        "step": int(step_counter[0]),
+                        "unmasked_indices": [int(i)],
+                        "values": [int(val)],
+                        "margins": [1.0],
+                        "board_state": board.copy(),
+                    })
+        return board, step_history
 
     def select_variable():
         """Chọn biến tiếp theo cần gán."""
@@ -182,7 +190,14 @@ def solve_csp(
             return None, []
         return best_idx, sorted(list(domains[best_idx]))
 
+    start_time = time.perf_counter()
+    aborted = [False]
+
     def backtrack() -> bool:
+        if aborted[0] or step_counter[0] >= max_steps or (time.perf_counter() - start_time) >= timeout:
+            aborted[0] = True
+            return False
+
         idx, candidates = select_variable()
 
         # Không còn ô trống nào -> Đã tìm ra lời giải hợp lệ
@@ -193,6 +208,10 @@ def solve_csp(
             return False
 
         for val in candidates:
+            if aborted[0] or step_counter[0] >= max_steps or (time.perf_counter() - start_time) >= timeout:
+                aborted[0] = True
+                return False
+
             # Lưu lại trạng thái domains để khôi phục khi quay lui
             saved_domains = {k: v.copy() for k, v in domains.items()}
 
@@ -210,17 +229,12 @@ def solve_csp(
             })
 
             consistent = True
-            if method == "ac3":
-                # Đẩy các cung liên quan đến ô vừa gán vào hàng đợi để lan truyền ràng buộc
-                arc_queue = deque([(neigh, idx) for neigh in neighbors_map[idx]])
-                consistent = _ac3(domains, neighbors_map, arc_queue)
-            else:
-                # Forward Checking cơ bản: Loại bỏ giá trị val khỏi miền giá trị các ô hàng xóm
-                for neigh in neighbors_map[idx]:
-                    domains[neigh].discard(val)
-                    if len(domains[neigh]) == 0 and board[neigh] == 0:
-                        consistent = False
-                        break
+            # Forward Checking cơ bản: Loại bỏ giá trị val khỏi miền giá trị các ô hàng xóm
+            for neigh in neighbors_map[idx]:
+                domains[neigh].discard(val)
+                if len(domains[neigh]) == 0 and board[neigh] == 0:
+                    consistent = False
+                    break
 
             if consistent and backtrack():
                 return True
@@ -228,6 +242,9 @@ def solve_csp(
             # Quay lui (backtrack) nếu bế tắc
             board[idx] = 0
             domains.update(saved_domains)
+
+            if aborted[0]:
+                return False
 
         return False
 
