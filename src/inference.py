@@ -1068,8 +1068,262 @@ def run_final_9x9_experiment(
     return final_results
 
 
+def run_ablation_9x9(
+    shared_dir: str = ".",
+    device: Optional[str] = None,
+    batch_size: int = 128,
+    seed: int = 42,
+) -> Dict:
+    """Task #12: Khảo sát độ nhạy (Ablation Study) cho `gumbel_scale` và `steps` trên 9x9.
+
+    Sử dụng cùng checkpoint `checkpoints/mdm_9x9_best.pt` với chiến lược `margin`
+    trên cả 2 tập `standard` và `hard`:
+      - Khảo sát `gumbel_scale` in [0.0, 0.25, 0.5, 1.0] (cố định `steps=50`)
+      - Khảo sát `steps` in [10, 25, 50] (cố định `gumbel_scale=0.5`)
+
+    Xuất kết quả chuẩn vào `<shared_dir>/results/ablation_9x9.pkl`.
+    """
+    from src.models import load_pretrained_mdm
+    from src.interfaces import validate_step_history
+
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    print("=" * 75)
+    print(f"TASK #12: ABLATION STUDY 9x9 (Device: {device}, Seed: {seed}, Batch: {batch_size})")
+    print("=" * 75)
+
+    mdm_ckpt = os.path.join(shared_dir, "checkpoints", "mdm_9x9_best.pt")
+    print(f"[*] Nạp TinyMDM từ: {mdm_ckpt}")
+    mdm_model = load_pretrained_mdm(mdm_ckpt, device=device, vocab_size=10, seq_len=81)
+
+    datasets_cfg = {
+        "standard": os.path.join(shared_dir, "data", "test_9x9_standard.npz"),
+        "hard": os.path.join(shared_dir, "data", "test_9x9_hard.npz"),
+    }
+    gumbel_scales = [0.0, 0.25, 0.5, 1.0]
+    step_counts = [10, 25, 50]
+
+    ablation_results: Dict = {}
+
+    for split_name, npz_path in datasets_cfg.items():
+        print(f"\n{'#' * 75}")
+        print(f"ABLATION TRÊN TẬP: {split_name.upper()} ({npz_path})")
+        print(f"{'#' * 75}")
+
+        data = np.load(npz_path)
+        test_inputs = data["quizzes"].astype(np.int64)
+        test_targets = data["solutions"].astype(np.int64)
+
+        split_res: Dict = {
+            "inputs": test_inputs,
+            "targets": test_targets,
+            "gumbel_scale": {},
+            "steps": {},
+        }
+
+        # 1. Khảo sát gumbel_scale (cố định steps=50)
+        print("\n>>> 1. Khảo sát gumbel_scale (steps=50, strategy='margin') <<<")
+        for gs in gumbel_scales:
+            torch.manual_seed(seed)
+            np.random.seed(seed)
+            if torch.cuda.is_available() and str(device).startswith("cuda"):
+                torch.cuda.manual_seed_all(seed)
+
+            t0 = time.time()
+            preds_arr, histories_list = _batched_adaptive_decode(
+                model=mdm_model,
+                quizzes_2d=test_inputs,
+                strategy="margin",
+                steps=50,
+                gumbel_scale=gs,
+                device=device,
+                sampling_mode="argmax",
+                batch_size=batch_size,
+            )
+            solve_time = time.time() - t0
+            assert validate_step_history(histories_list[0], seq_len=81)
+
+            board_acc = float(np.mean([np.array_equal(p, t) for p, t in zip(preds_arr, test_targets)]) * 100.0)
+            cell_acc = float(np.mean(preds_arr == test_targets) * 100.0)
+
+            split_res["gumbel_scale"][gs] = {
+                "preds": preds_arr,
+                "histories": histories_list,
+                "solve_time": float(round(solve_time, 4)),
+                "board_acc": round(board_acc, 4),
+                "cell_acc": round(cell_acc, 4),
+            }
+            print(
+                f"  - gumbel_scale={gs:4.2f}: Time={solve_time:6.2f}s "
+                f"| Board Acc={board_acc:6.2f}% | Cell Acc={cell_acc:6.2f}%"
+            )
+
+        # 2. Khảo sát steps (cố định gumbel_scale=0.5)
+        print("\n>>> 2. Khảo sát steps (gumbel_scale=0.5, strategy='margin') <<<")
+        for st in step_counts:
+            torch.manual_seed(seed)
+            np.random.seed(seed)
+            if torch.cuda.is_available() and str(device).startswith("cuda"):
+                torch.cuda.manual_seed_all(seed)
+
+            t0 = time.time()
+            preds_arr, histories_list = _batched_adaptive_decode(
+                model=mdm_model,
+                quizzes_2d=test_inputs,
+                strategy="margin",
+                steps=st,
+                gumbel_scale=0.5,
+                device=device,
+                sampling_mode="argmax",
+                batch_size=batch_size,
+            )
+            solve_time = time.time() - t0
+            assert validate_step_history(histories_list[0], seq_len=81)
+
+            board_acc = float(np.mean([np.array_equal(p, t) for p, t in zip(preds_arr, test_targets)]) * 100.0)
+            cell_acc = float(np.mean(preds_arr == test_targets) * 100.0)
+
+            split_res["steps"][st] = {
+                "preds": preds_arr,
+                "histories": histories_list,
+                "solve_time": float(round(solve_time, 4)),
+                "board_acc": round(board_acc, 4),
+                "cell_acc": round(cell_acc, 4),
+            }
+            print(
+                f"  - steps={st:2d}: Time={solve_time:6.2f}s "
+                f"| Board Acc={board_acc:6.2f}% | Cell Acc={cell_acc:6.2f}%"
+            )
+
+        ablation_results[split_name] = split_res
+
+    results_dir = os.path.join(shared_dir, "results")
+    os.makedirs(results_dir, exist_ok=True)
+    out_path = os.path.join(results_dir, "ablation_9x9.pkl")
+    with open(out_path, "wb") as f:
+        pickle.dump(ablation_results, f)
+
+    print("\n" + "=" * 75)
+    print(f"[OK] Đã lưu kết quả Ablation 9x9 tại: {out_path}")
+    print("=" * 75)
+    return ablation_results
+
+
+def extract_gold_demo_samples_9x9(
+    shared_dir: str = ".",
+    seed: int = 42,
+    max_samples: int = 5,
+) -> List[Dict]:
+    """Task #13 (Phần 1): Lọc tối đa 5 bảng Gold Samples 9x9 từ `final_inference_9x9.pkl`.
+
+    Ưu tiên theo thứ tự:
+      - Hạng 1 (Nghiêm ngặt): MDM Margin đúng 100% AND MDM Random sai AND ARM sai.
+      - Hạng 2 (Dự phòng): MDM Margin đúng 100% AND (MDM Random sai OR ARM sai).
+      - Hạng 3 (Nếu chưa đủ): Xếp hạng theo độ vượt trội Cell Accuracy của Margin
+        so với max(Random, ARM).
+
+    Xuất kết quả vào `<shared_dir>/results/gold_demo_samples_9x9.pkl`.
+    """
+    results_dir = os.path.join(shared_dir, "results")
+    final_pkl = os.path.join(results_dir, "final_inference_9x9.pkl")
+    if not os.path.isfile(final_pkl):
+        raise FileNotFoundError(
+            f"Không tìm thấy {final_pkl}. Hãy chạy Task #11 (--run_final_9x9) trước!"
+        )
+
+    print("=" * 75)
+    print(f"TASK #13 (PHẦN 1): LỌC {max_samples} GOLD DEMO SAMPLES 9x9 (Seed: {seed})")
+    print("=" * 75)
+
+    with open(final_pkl, "rb") as f:
+        final_results = pickle.load(f)
+
+    tier1_candidates: List[Dict] = []
+    tier2_candidates: List[Dict] = []
+    tier3_candidates: List[Tuple[float, float, Dict]] = []
+
+    for split_name in ("standard", "hard"):
+        if split_name not in final_results:
+            continue
+        split_data = final_results[split_name]
+        inputs_2d = split_data["inputs"]
+        targets_2d = split_data["targets"]
+
+        m_preds = split_data["margin"][seed]["preds"]
+        m_hists = split_data["margin"][seed]["histories"]
+        t_preds = split_data["top_prob"][seed]["preds"]
+        r_preds = split_data["random"][seed]["preds"]
+        r_hists = split_data["random"][seed]["histories"]
+        a_preds = split_data["arm"][seed]["preds"]
+        a_hists = split_data["arm"][seed]["histories"]
+
+        for idx in range(len(inputs_2d)):
+            target = targets_2d[idx]
+            m_ok = bool(np.array_equal(m_preds[idx], target))
+            r_ok = bool(np.array_equal(r_preds[idx], target))
+            a_ok = bool(np.array_equal(a_preds[idx], target))
+
+            entry = {
+                "sample_idx": int(idx),
+                "split": split_name,
+                "quiz_1d": inputs_2d[idx],
+                "target_1d": target,
+                "margin_pred": m_preds[idx],
+                "top_prob_pred": t_preds[idx],
+                "random_pred": r_preds[idx],
+                "arm_pred": a_preds[idx],
+                "margin_history": m_hists[idx],
+                "random_history": r_hists[idx],
+                "arm_history": a_hists[idx],
+            }
+
+            if m_ok and (not r_ok) and (not a_ok):
+                tier1_candidates.append(entry)
+            elif m_ok and ((not r_ok) or (not a_ok)):
+                tier2_candidates.append(entry)
+            else:
+                m_cell = float(np.mean(m_preds[idx] == target))
+                r_cell = float(np.mean(r_preds[idx] == target))
+                a_cell = float(np.mean(a_preds[idx] == target))
+                gap = m_cell - max(r_cell, a_cell)
+                tier3_candidates.append((gap, m_cell, entry))
+
+    gold_samples: List[Dict] = []
+    gold_samples.extend(tier1_candidates[:max_samples])
+    if len(gold_samples) < max_samples:
+        need = max_samples - len(gold_samples)
+        gold_samples.extend(tier2_candidates[:need])
+    if len(gold_samples) < max_samples:
+        need = max_samples - len(gold_samples)
+        tier3_candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        gold_samples.extend([item[2] for item in tier3_candidates[:need]])
+
+    print(
+        f"[*] Thống kê ứng viên: Tier1 (Margin đúng, Random & ARM sai)={len(tier1_candidates)} | "
+        f"Tier2={len(tier2_candidates)} | Tổng chọn={len(gold_samples)}"
+    )
+    for item in gold_samples:
+        m_c = float(np.mean(item["margin_pred"] == item["target_1d"])) * 100.0
+        r_c = float(np.mean(item["random_pred"] == item["target_1d"])) * 100.0
+        a_c = float(np.mean(item["arm_pred"] == item["target_1d"])) * 100.0
+        print(
+            f"  - [{item['split']}] idx={item['sample_idx']:3d} | "
+            f"Margin={m_c:5.1f}% | Random={r_c:5.1f}% | ARM={a_c:5.1f}%"
+        )
+
+    os.makedirs(results_dir, exist_ok=True)
+    out_path = os.path.join(results_dir, "gold_demo_samples_9x9.pkl")
+    with open(out_path, "wb") as f:
+        pickle.dump(gold_samples, f)
+
+    print(f"[OK] Đã lưu {len(gold_samples)} Gold Demo Samples 9x9 tại: {out_path}")
+    print("=" * 75)
+    return gold_samples
+
+
 # ---------------------------------------------------------------------------
-# CLI & Unit Test tự động (Kiểm thử Ngày 1-2 & Chạy Task 15 / Task #11)
+# CLI & Unit Test tự động (Kiểm thử Ngày 1-2 & Chạy Task 15 / Task #11 / #12 / #13)
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
@@ -1077,7 +1331,10 @@ if __name__ == "__main__":
     parser.add_argument("--shared_dir", type=str, default=".", help="Thư mục gốc chứa data/, checkpoints/, results/")
     parser.add_argument("--run_experiment", action="store_true", help="Chạy thực nghiệm Task 15 (Pilot)")
     parser.add_argument("--run_final_9x9", action="store_true", help="Chạy thực nghiệm Task #11 (Final 9x9)")
+    parser.add_argument("--run_ablation_9x9", action="store_true", help="Chạy thực nghiệm Task #12 (Ablation 9x9)")
+    parser.add_argument("--extract_gold_9x9", action="store_true", help="Chạy Task #13 Phần 1 (Lọc 5 Gold Samples 9x9)")
     parser.add_argument("--batch_size", type=int, default=128, help="Batch size cho suy luận 9x9")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed cho Ablation / lọc Gold Samples")
     parser.add_argument("--quick_test", action="store_true", help="Chạy nhanh 1 seed (42) trên 20 mẫu")
     parser.add_argument("--unit_test_only", action="store_true", help="Chỉ chạy self-test Ngày 1-2")
     parser.add_argument("--device", type=str, default=None, help="Thiết bị ('cpu' hoặc 'cuda', mặc định tự động)")
@@ -1090,6 +1347,19 @@ if __name__ == "__main__":
             shared_dir=args.shared_dir,
             device=run_device,
             batch_size=args.batch_size,
+        )
+    elif args.run_ablation_9x9:
+        run_ablation_9x9(
+            shared_dir=args.shared_dir,
+            device=run_device,
+            batch_size=args.batch_size,
+            seed=args.seed,
+        )
+    elif args.extract_gold_9x9:
+        extract_gold_demo_samples_9x9(
+            shared_dir=args.shared_dir,
+            seed=args.seed,
+            max_samples=5,
         )
     elif args.run_experiment:
         run_task15_experiment(
