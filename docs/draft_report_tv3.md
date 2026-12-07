@@ -101,7 +101,7 @@ Module suy luận của TV3 trong `src/inference.py` hiện thực hóa đầy �
 
 - **Hàm `sample_gumbel(shape, device="cpu", eps=1e-10)`:** Sinh nhiễu phân phối Gumbel chuẩn bằng công thức nghịch đảo $-\ln(-\ln(U + \epsilon) + \epsilon)$ với $U \sim \mathcal{U}(0, 1)$.
 - **Hàm `compute_k_unmask(num_masked, step_idx, actual_steps, schedule="linear")`:** Tính số lượng ô $K$ cần mở khóa tại mỗi bước theo lịch trình tuyến tính, đảm bảo $K \in [1, \text{num\_masked}]$ và giải phóng toàn bộ ô còn lại ở bước cuối.
-- **Hàm `adaptive_decode(model, quiz_1d, strategy="margin", steps=50, gumbel_scale=0.5, device="cpu", sampling_mode="argmax")`:**
+- **Hàm `adaptive_decode(model, quiz_1d, strategy="margin", steps=50, gumbel_scale=0.5, device="cpu", sampling_mode="multinomial")`:**
   - Chạy trong ngữ cảnh `@torch.no_grad()` và `model.eval()`.
   - Số bước giải mã thực tế `actual_steps = min(steps, initial_masks)` (mặc định `steps=50`).
   - Tại mỗi bước: ép `logits[:, 0] = -1e9` để **triệt tiêu hoàn toàn** xác suất dự đoán lại token `[MASK] = 0` (đồng thời ép `-1e9` cho các token $> N$ nếu kích thước từ điển lớn hơn $N+1$), sau đó tính `probs = torch.softmax(logits, dim=-1)` và lấy `top2` bằng `torch.topk(probs, k=2, dim=-1)`.
@@ -144,8 +144,8 @@ Do đó, nhóm nâng cấp toàn bộ thực nghiệm chính thức lên bộ **
 
 2. **Khảo sát Siêu tham số (`run_ablation_9x9` — Task #12):**
    - Thực hiện trên cùng checkpoint `mdm_9x9_best.pt` với chiến lược `margin` (tại `seed=42`) trên cả 2 tập `Standard` và `Hard`:
-     - **Khảo sát hệ số nhiễu Gumbel (`gumbel_scale`):** Thử nghiệm các mức $\gamma \in \{0.0, 0.1, 0.2, 0.5\}$ *(trong mã nguồn `run_ablation_9x9` hỗ trợ cấu hình linh hoạt `[0.0, 0.25, 0.5, 1.0]`)* với `steps=50` cố định để đánh giá sự đánh đổi giữa khai thác tham lam ($\gamma = 0.0$) và khám phá có kiểm soát ($\gamma = 0.5$).
-     - **Khảo sát số bước giải mã (`steps`):** Thử nghiệm các mức $T \in \{10, 20, 50\}$ *(cấu hình mặc định trong `src/inference.py`: `[10, 25, 50]`)* với `gumbel_scale=0.5` cố định để phân tích đánh đổi giữa tốc độ suy luận (*solve time*) và độ chính xác toàn bảng (*Board Accuracy*).
+     - **Khảo sát hệ số nhiễu Gumbel (`gumbel_scale`):** Thử nghiệm các mức $\gamma \in \{0.0, 0.1, 0.2, 0.5\}$ với `steps=50` cố định để đánh giá sự đánh đổi giữa khai thác tham lam ($\gamma = 0.0$) và khám phá có kiểm soát ($\gamma = 0.5$).
+     - **Khảo sát số bước giải mã (`steps`):** Thử nghiệm các mức $T \in \{10, 20, 50\}$ với `gumbel_scale=0.5` cố định để phân tích đánh đổi giữa tốc độ suy luận (*solve time*) và độ chính xác toàn bảng (*Board Accuracy*).
 
    | Tham số khảo sát | Giá trị | Standard — Board Acc (%) | Hard — Board Acc (%) | Thời gian giải (s) |
    | :--- | :---: | :---: | :---: | :---: |

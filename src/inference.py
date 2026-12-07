@@ -115,7 +115,7 @@ def adaptive_decode(
     steps: int = 50,
     gumbel_scale: float = 0.5,
     device: str = "cpu",
-    sampling_mode: str = "argmax",
+    sampling_mode: str = "multinomial",
 ) -> Tuple[np.ndarray, List[Dict]]:
     """Giải mã thích ứng bảng Sudoku bằng Masked Diffusion Model (MDM).
 
@@ -396,7 +396,7 @@ def run_inference_on_dataset(
     steps: int = 50,
     gumbel_scale: float = 0.5,
     device: str = "cpu",
-    sampling_mode: str = "argmax",
+    sampling_mode: str = "multinomial",
 ) -> Tuple[np.ndarray, List[List[Dict]]]:
     """Chạy suy luận adaptive decoding trên một tập đề bài Sudoku (Batch/Dataset).
 
@@ -767,7 +767,7 @@ def _batched_adaptive_decode(
     steps: int = 50,
     gumbel_scale: float = 0.5,
     device: str = "cpu",
-    sampling_mode: str = "argmax",
+    sampling_mode: str = "multinomial",
     batch_size: int = 128,
 ) -> Tuple[np.ndarray, List[List[Dict]]]:
     """Chạy adaptive_decode theo mini-batch để tăng tốc forward pass trên tập lớn."""
@@ -968,7 +968,12 @@ def run_final_9x9_experiment(
         "standard": os.path.join(shared_dir, "data", "test_9x9_standard.npz"),
         "hard": os.path.join(shared_dir, "data", "test_9x9_hard.npz"),
     }
-    methods = ["arm", "random", "top_prob", "margin"]
+    method_configs = [
+        ("arm", None),
+        ("mdm_random", "random"),
+        ("mdm_top_prob", "top_prob"),
+        ("mdm_margin", "margin"),
+    ]
     seeds = [42, 123, 999]
 
     final_results: Dict = {}
@@ -981,19 +986,20 @@ def run_final_9x9_experiment(
         data = np.load(npz_path)
         test_inputs = data["quizzes"].astype(np.int64)
         test_targets = data["solutions"].astype(np.int64)
+        n_boards = len(test_inputs)
         print(f"  - Shape inputs: {test_inputs.shape}, targets: {test_targets.shape}")
 
         split_dict: Dict = {
             "inputs": test_inputs,
             "targets": test_targets,
             "arm": {},
-            "random": {},
-            "top_prob": {},
-            "margin": {},
+            "mdm_random": {},
+            "mdm_top_prob": {},
+            "mdm_margin": {},
         }
 
-        for method in methods:
-            print(f"\n>>> Phương pháp: [{method.upper()}] <<<")
+        for method_key, mdm_strategy in method_configs:
+            print(f"\n>>> Phương pháp: [{method_key.upper()}] <<<")
             arm_cached = None
             for seed in seeds:
                 torch.manual_seed(seed)
@@ -1001,7 +1007,7 @@ def run_final_9x9_experiment(
                 if torch.cuda.is_available() and str(device).startswith("cuda"):
                     torch.cuda.manual_seed_all(seed)
 
-                if method == "arm":
+                if method_key == "arm":
                     if arm_cached is None:
                         t0 = time.time()
                         preds_arr, histories_list = _batched_arm_decode(
@@ -1020,19 +1026,19 @@ def run_final_9x9_experiment(
                     preds_arr, histories_list = _batched_adaptive_decode(
                         model=mdm_model,
                         quizzes_2d=test_inputs,
-                        strategy=method,
+                        strategy=mdm_strategy,
                         steps=50,
                         gumbel_scale=0.5,
                         device=device,
-                        sampling_mode="argmax",
+                        sampling_mode="multinomial",
                         batch_size=batch_size,
                     )
                     solve_time = time.time() - t0
 
                 # Kiểm tra tính hợp lệ Data Contract trên mẫu đầu tiên + toàn bộ cấu trúc
-                assert len(histories_list) == len(test_inputs)
+                assert len(histories_list) == n_boards
                 assert validate_step_history(histories_list[0], seq_len=81), (
-                    f"step_history mẫu 0 của {split_name}/{method}/seed={seed} không hợp lệ!"
+                    f"step_history mẫu 0 của {split_name}/{method_key}/seed={seed} không hợp lệ!"
                 )
                 req_keys = {"step", "unmasked_indices", "values", "margins", "board_state"}
                 for h_idx, h_item in enumerate(histories_list):
@@ -1043,10 +1049,14 @@ def run_final_9x9_experiment(
                 board_acc = np.mean([np.array_equal(p, t) for p, t in zip(preds_arr, test_targets)]) * 100.0
                 cell_acc = np.mean(preds_arr == test_targets) * 100.0
 
-                split_dict[method][seed] = {
+                split_dict[method_key][seed] = {
                     "preds": preds_arr,
                     "histories": histories_list,
+                    "inputs": test_inputs,
+                    "targets": test_targets,
+                    "times": [float(solve_time) / n_boards] * n_boards,
                     "solve_time": float(round(solve_time, 4)),
+                    "time_sec": float(round(solve_time, 4)),
                 }
 
                 print(
@@ -1077,11 +1087,12 @@ def run_ablation_9x9(
     """Task #12: Khảo sát độ nhạy (Ablation Study) cho `gumbel_scale` và `steps` trên 9x9.
 
     Sử dụng cùng checkpoint `checkpoints/mdm_9x9_best.pt` với chiến lược `margin`
-    trên cả 2 tập `standard` và `hard`:
-      - Khảo sát `gumbel_scale` in [0.0, 0.25, 0.5, 1.0] (cố định `steps=50`)
-      - Khảo sát `steps` in [10, 25, 50] (cố định `gumbel_scale=0.5`)
+    (`sampling_mode="multinomial"`) trên cả 2 tập `standard` và `hard`:
+      - Khảo sát `gumbel_scale` in [0.0, 0.1, 0.2, 0.5] (cố định `steps=50`)
+      - Khảo sát `steps` in [10, 20, 50] (cố định `gumbel_scale=0.5`)
 
-    Xuất kết quả chuẩn vào `<shared_dir>/results/ablation_9x9.pkl`.
+    Xuất kết quả chuẩn (kèm danh sách `"runs"` ở cấp ngoài cùng) vào
+    `<shared_dir>/results/ablation_9x9.pkl`.
     """
     from src.models import load_pretrained_mdm
     from src.interfaces import validate_step_history
@@ -1101,10 +1112,11 @@ def run_ablation_9x9(
         "standard": os.path.join(shared_dir, "data", "test_9x9_standard.npz"),
         "hard": os.path.join(shared_dir, "data", "test_9x9_hard.npz"),
     }
-    gumbel_scales = [0.0, 0.25, 0.5, 1.0]
-    step_counts = [10, 25, 50]
+    gumbel_scales = [0.0, 0.1, 0.2, 0.5]
+    step_counts = [10, 20, 50]
 
     ablation_results: Dict = {}
+    runs_list: List[Dict] = []
 
     for split_name, npz_path in datasets_cfg.items():
         print(f"\n{'#' * 75}")
@@ -1121,6 +1133,7 @@ def run_ablation_9x9(
             "gumbel_scale": {},
             "steps": {},
         }
+        method_label = "mdm_margin" if split_name == "standard" else "MDM Margin (Hard)"
 
         # 1. Khảo sát gumbel_scale (cố định steps=50)
         print("\n>>> 1. Khảo sát gumbel_scale (steps=50, strategy='margin') <<<")
@@ -1138,7 +1151,7 @@ def run_ablation_9x9(
                 steps=50,
                 gumbel_scale=gs,
                 device=device,
-                sampling_mode="argmax",
+                sampling_mode="multinomial",
                 batch_size=batch_size,
             )
             solve_time = time.time() - t0
@@ -1154,6 +1167,20 @@ def run_ablation_9x9(
                 "board_acc": round(board_acc, 4),
                 "cell_acc": round(cell_acc, 4),
             }
+            runs_list.append({
+                "method": method_label,
+                "split": split_name,
+                "axis": "gumbel_scale",
+                "gumbel_scale": float(gs),
+                "steps": 50,
+                "sampling_mode": "multinomial",
+                "preds": preds_arr,
+                "targets": test_targets,
+                "inputs": test_inputs,
+                "histories": histories_list,
+                "solve_time": float(round(solve_time, 4)),
+                "time_sec": float(round(solve_time, 4)),
+            })
             print(
                 f"  - gumbel_scale={gs:4.2f}: Time={solve_time:6.2f}s "
                 f"| Board Acc={board_acc:6.2f}% | Cell Acc={cell_acc:6.2f}%"
@@ -1175,7 +1202,7 @@ def run_ablation_9x9(
                 steps=st,
                 gumbel_scale=0.5,
                 device=device,
-                sampling_mode="argmax",
+                sampling_mode="multinomial",
                 batch_size=batch_size,
             )
             solve_time = time.time() - t0
@@ -1191,12 +1218,28 @@ def run_ablation_9x9(
                 "board_acc": round(board_acc, 4),
                 "cell_acc": round(cell_acc, 4),
             }
+            runs_list.append({
+                "method": method_label,
+                "split": split_name,
+                "axis": "steps",
+                "gumbel_scale": 0.5,
+                "steps": int(st),
+                "sampling_mode": "multinomial",
+                "preds": preds_arr,
+                "targets": test_targets,
+                "inputs": test_inputs,
+                "histories": histories_list,
+                "solve_time": float(round(solve_time, 4)),
+                "time_sec": float(round(solve_time, 4)),
+            })
             print(
                 f"  - steps={st:2d}: Time={solve_time:6.2f}s "
                 f"| Board Acc={board_acc:6.2f}% | Cell Acc={cell_acc:6.2f}%"
             )
 
         ablation_results[split_name] = split_res
+
+    ablation_results["runs"] = runs_list
 
     results_dir = os.path.join(shared_dir, "results")
     os.makedirs(results_dir, exist_ok=True)
@@ -1205,7 +1248,7 @@ def run_ablation_9x9(
         pickle.dump(ablation_results, f)
 
     print("\n" + "=" * 75)
-    print(f"[OK] Đã lưu kết quả Ablation 9x9 tại: {out_path}")
+    print(f"[OK] Đã lưu kết quả Ablation 9x9 tại: {out_path} ({len(runs_list)} runs)")
     print("=" * 75)
     return ablation_results
 
@@ -1216,6 +1259,9 @@ def extract_gold_demo_samples_9x9(
     max_samples: int = 5,
 ) -> List[Dict]:
     """Task #13 (Phần 1): Lọc tối đa 5 bảng Gold Samples 9x9 từ `final_inference_9x9.pkl`.
+
+    Phân bổ cân bằng: 3 mẫu từ `"standard"` + 2 mẫu từ `"hard"` (chỉ lấy bù nếu
+    một tập không đủ ứng viên).
 
     Ưu tiên theo thứ tự:
       - Hạng 1 (Nghiêm ngặt): MDM Margin đúng 100% AND MDM Random sai AND ARM sai.
@@ -1239,24 +1285,31 @@ def extract_gold_demo_samples_9x9(
     with open(final_pkl, "rb") as f:
         final_results = pickle.load(f)
 
-    tier1_candidates: List[Dict] = []
-    tier2_candidates: List[Dict] = []
-    tier3_candidates: List[Tuple[float, float, Dict]] = []
+    tier1_by_split: Dict[str, List[Dict]] = {"standard": [], "hard": []}
+    tier2_by_split: Dict[str, List[Dict]] = {"standard": [], "hard": []}
+    tier3_by_split: Dict[str, List[Tuple[float, float, Dict]]] = {"standard": [], "hard": []}
 
     for split_name in ("standard", "hard"):
         if split_name not in final_results:
             continue
         split_data = final_results[split_name]
-        inputs_2d = split_data["inputs"]
-        targets_2d = split_data["targets"]
 
-        m_preds = split_data["margin"][seed]["preds"]
-        m_hists = split_data["margin"][seed]["histories"]
-        t_preds = split_data["top_prob"][seed]["preds"]
-        r_preds = split_data["random"][seed]["preds"]
-        r_hists = split_data["random"][seed]["histories"]
-        a_preds = split_data["arm"][seed]["preds"]
-        a_hists = split_data["arm"][seed]["histories"]
+        margin_key = "mdm_margin" if "mdm_margin" in split_data else "margin"
+        top_key = "mdm_top_prob" if "mdm_top_prob" in split_data else "top_prob"
+        rand_key = "mdm_random" if "mdm_random" in split_data else "random"
+        arm_key = "arm"
+
+        inputs_2d = split_data.get("inputs", split_data[margin_key][seed]["inputs"])
+        targets_2d = split_data.get("targets", split_data[margin_key][seed]["targets"])
+
+        m_preds = split_data[margin_key][seed]["preds"]
+        m_hists = split_data[margin_key][seed]["histories"]
+        t_preds = split_data[top_key][seed]["preds"]
+        t_hists = split_data[top_key][seed]["histories"]
+        r_preds = split_data[rand_key][seed]["preds"]
+        r_hists = split_data[rand_key][seed]["histories"]
+        a_preds = split_data[arm_key][seed]["preds"]
+        a_hists = split_data[arm_key][seed]["histories"]
 
         for idx in range(len(inputs_2d)):
             target = targets_2d[idx]
@@ -1266,6 +1319,7 @@ def extract_gold_demo_samples_9x9(
 
             entry = {
                 "sample_idx": int(idx),
+                "test_index": int(idx),
                 "split": split_name,
                 "quiz_1d": inputs_2d[idx],
                 "target_1d": target,
@@ -1274,34 +1328,61 @@ def extract_gold_demo_samples_9x9(
                 "random_pred": r_preds[idx],
                 "arm_pred": a_preds[idx],
                 "margin_history": m_hists[idx],
+                "top_prob_history": t_hists[idx],
                 "random_history": r_hists[idx],
                 "arm_history": a_hists[idx],
             }
 
             if m_ok and (not r_ok) and (not a_ok):
-                tier1_candidates.append(entry)
+                tier1_by_split[split_name].append(entry)
             elif m_ok and ((not r_ok) or (not a_ok)):
-                tier2_candidates.append(entry)
+                tier2_by_split[split_name].append(entry)
             else:
                 m_cell = float(np.mean(m_preds[idx] == target))
                 r_cell = float(np.mean(r_preds[idx] == target))
                 a_cell = float(np.mean(a_preds[idx] == target))
                 gap = m_cell - max(r_cell, a_cell)
-                tier3_candidates.append((gap, m_cell, entry))
+                tier3_by_split[split_name].append((gap, m_cell, entry))
 
+    # Phân bổ mục tiêu: 3 mẫu standard + 2 mẫu hard (hoặc theo tỷ lệ nếu max_samples != 5)
+    target_counts = {"standard": min(3, max_samples), "hard": max(0, max_samples - 3)}
     gold_samples: List[Dict] = []
-    gold_samples.extend(tier1_candidates[:max_samples])
+    chosen_keys = set()
+
+    for sp in ("standard", "hard"):
+        need = target_counts[sp]
+        pool = tier1_by_split[sp] + tier2_by_split[sp]
+        if len(pool) < need:
+            t3_sorted = sorted(tier3_by_split[sp], key=lambda x: (x[0], x[1]), reverse=True)
+            pool.extend([item[2] for item in t3_sorted])
+        for entry in pool[:need]:
+            gold_samples.append(entry)
+            chosen_keys.add((entry["split"], entry["sample_idx"]))
+
+    # Bù nếu một tập không đủ ứng viên
     if len(gold_samples) < max_samples:
-        need = max_samples - len(gold_samples)
-        gold_samples.extend(tier2_candidates[:need])
-    if len(gold_samples) < max_samples:
-        need = max_samples - len(gold_samples)
-        tier3_candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
-        gold_samples.extend([item[2] for item in tier3_candidates[:need]])
+        fallback_pool: List[Dict] = []
+        for sp in ("standard", "hard"):
+            fallback_pool.extend(tier1_by_split[sp])
+        for sp in ("standard", "hard"):
+            fallback_pool.extend(tier2_by_split[sp])
+        all_t3 = sorted(
+            tier3_by_split["standard"] + tier3_by_split["hard"],
+            key=lambda x: (x[0], x[1]),
+            reverse=True,
+        )
+        fallback_pool.extend([item[2] for item in all_t3])
+        for entry in fallback_pool:
+            if len(gold_samples) >= max_samples:
+                break
+            k = (entry["split"], entry["sample_idx"])
+            if k not in chosen_keys:
+                gold_samples.append(entry)
+                chosen_keys.add(k)
 
     print(
-        f"[*] Thống kê ứng viên: Tier1 (Margin đúng, Random & ARM sai)={len(tier1_candidates)} | "
-        f"Tier2={len(tier2_candidates)} | Tổng chọn={len(gold_samples)}"
+        f"[*] Thống kê ứng viên Tier1: standard={len(tier1_by_split['standard'])}, "
+        f"hard={len(tier1_by_split['hard'])} | Tổng chọn={len(gold_samples)}"
     )
     for item in gold_samples:
         m_c = float(np.mean(item["margin_pred"] == item["target_1d"])) * 100.0
