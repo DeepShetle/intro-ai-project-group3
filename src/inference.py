@@ -313,6 +313,48 @@ def arm_decode(
     n_size = int(np.sqrt(seq_len))
     step_history: List[Dict] = []
 
+    # TinyARM được train trên chuỗi ghép [quiz, solution] độ dài 2 * seq_len
+    is_prefix_arm = (
+        hasattr(model, "pos_embedding")
+        and getattr(model, "pos_embedding").shape[1] >= 2 * seq_len
+    )
+
+    if is_prefix_arm:
+        seq = x_t.clone()
+        board = x_t[0].clone()
+        for pos in range(seq_len):
+            if board[pos].item() != 0:
+                seq = torch.cat([seq, board[pos].view(1, 1)], dim=1)
+                continue
+
+            pos_logits = model(seq)[0, -1, :].clone()
+            pos_logits[0] = -1e9
+            if pos_logits.shape[0] > n_size + 1:
+                pos_logits[n_size + 1:] = -1e9
+
+            pos_probs = torch.softmax(pos_logits, dim=-1)
+            top2_vals, top2_idx = torch.topk(pos_probs, k=2, dim=-1)
+            raw_margin = float((top2_vals[0] - top2_vals[1]).item())
+
+            if sampling_mode == "multinomial":
+                val = int(torch.multinomial(pos_probs, num_samples=1).item())
+            else:
+                val = int(top2_idx[0].item())
+
+            board[pos] = val
+            seq = torch.cat([seq, torch.tensor([[val]], dtype=torch.long, device=device)], dim=1)
+
+            step_history.append({
+                "step": int(len(step_history) + 1),
+                "unmasked_indices": [int(pos)],
+                "values": [int(val)],
+                "margins": [round(float(raw_margin), 4)],
+                "board_state": board.cpu().numpy().copy().astype(np.int64),
+            })
+
+        pred_board_1d = board.cpu().numpy().astype(np.int64)
+        return pred_board_1d, step_history
+
     for pos in range(seq_len):
         if x_t[0, pos].item() != 0:
             continue
@@ -717,25 +759,343 @@ def run_task15_experiment(
     return mdm_results, gold_samples
 
 
+@torch.no_grad()
+def _batched_adaptive_decode(
+    model: nn.Module,
+    quizzes_2d: np.ndarray,
+    strategy: str = "margin",
+    steps: int = 50,
+    gumbel_scale: float = 0.5,
+    device: str = "cpu",
+    sampling_mode: str = "argmax",
+    batch_size: int = 128,
+) -> Tuple[np.ndarray, List[List[Dict]]]:
+    """Chạy adaptive_decode theo mini-batch để tăng tốc forward pass trên tập lớn."""
+    model.eval()
+    model = model.to(device)
+
+    total_samples, seq_len = quizzes_2d.shape
+    n_size = int(np.sqrt(seq_len))
+    all_preds: List[np.ndarray] = []
+    all_histories: List[List[Dict]] = []
+
+    for start in range(0, total_samples, batch_size):
+        chunk = quizzes_2d[start : start + batch_size]
+        bsz = len(chunk)
+        x_t = torch.tensor(chunk, dtype=torch.long, device=device)
+        initial_masks = (x_t == 0).sum(dim=1).tolist()
+        actual_steps_list = [min(steps, m) if m > 0 else 0 for m in initial_masks]
+        max_steps = max(actual_steps_list) if bsz > 0 else 0
+
+        chunk_histories: List[List[Dict]] = [[] for _ in range(bsz)]
+
+        for step_idx in range(max_steps):
+            active_indices = [
+                b for b in range(bsz)
+                if step_idx < actual_steps_list[b] and (x_t[b] == 0).any().item()
+            ]
+            if not active_indices:
+                break
+
+            logits = model(x_t).clone()
+            logits[:, :, 0] = -1e9
+            if logits.shape[-1] > n_size + 1:
+                logits[:, :, n_size + 1 :] = -1e9
+
+            probs = torch.softmax(logits, dim=-1)
+            top2_vals, top2_idx = torch.topk(probs, k=2, dim=-1)
+            top1_prob = top2_vals[:, :, 0]
+            top2_prob = top2_vals[:, :, 1]
+            pred_tokens = top2_idx[:, :, 0]
+            raw_margins = top1_prob - top2_prob
+
+            for b in active_indices:
+                mask_positions = torch.where(x_t[b] == 0)[0]
+                num_masked = len(mask_positions)
+                if num_masked == 0:
+                    continue
+
+                if strategy == "random":
+                    scores = torch.rand(num_masked, device=device)
+                elif strategy == "top_prob":
+                    scores = top1_prob[b, mask_positions]
+                    if gumbel_scale > 0:
+                        scores = scores + gumbel_scale * sample_gumbel(scores.shape, device=device, eps=1e-10)
+                elif strategy == "margin":
+                    scores = raw_margins[b, mask_positions]
+                    if gumbel_scale > 0:
+                        scores = scores + gumbel_scale * sample_gumbel(scores.shape, device=device, eps=1e-10)
+                else:
+                    raise ValueError(f"Chiến lược không hợp lệ: '{strategy}'")
+
+                k = compute_k_unmask(
+                    num_masked=num_masked,
+                    step_idx=step_idx,
+                    actual_steps=actual_steps_list[b],
+                    schedule="linear",
+                )
+                k = min(k, num_masked)
+
+                topk_rel = torch.topk(scores, k=k).indices
+                chosen_indices = mask_positions[topk_rel]
+                if sampling_mode == "multinomial":
+                    chosen_values = torch.multinomial(probs[b, chosen_indices], num_samples=1).squeeze(-1)
+                else:
+                    chosen_values = pred_tokens[b, chosen_indices]
+                chosen_margins = raw_margins[b, chosen_indices]
+
+                x_t[b, chosen_indices] = chosen_values
+                chunk_histories[b].append({
+                    "step": int(len(chunk_histories[b]) + 1),
+                    "unmasked_indices": chosen_indices.cpu().tolist(),
+                    "values": chosen_values.cpu().tolist(),
+                    "margins": [round(float(m), 4) for m in chosen_margins.cpu().tolist()],
+                    "board_state": x_t[b].cpu().numpy().copy().astype(np.int64),
+                })
+
+        all_preds.append(x_t.cpu().numpy().astype(np.int64))
+        all_histories.extend(chunk_histories)
+
+    preds_2d = np.concatenate(all_preds, axis=0) if all_preds else np.empty((0, seq_len), dtype=np.int64)
+    return preds_2d, all_histories
+
+
+@torch.no_grad()
+def _batched_arm_decode(
+    model: nn.Module,
+    quizzes_2d: np.ndarray,
+    device: str = "cpu",
+    sampling_mode: str = "argmax",
+    batch_size: int = 128,
+) -> Tuple[np.ndarray, List[List[Dict]]]:
+    """Chạy arm_decode theo mini-batch cho TinyARM (hỗ trợ prefix [quiz, partial_solution])."""
+    model.eval()
+    model = model.to(device)
+
+    total_samples, seq_len = quizzes_2d.shape
+    n_size = int(np.sqrt(seq_len))
+    is_prefix_arm = (
+        hasattr(model, "pos_embedding")
+        and getattr(model, "pos_embedding").shape[1] >= 2 * seq_len
+    )
+
+    if not is_prefix_arm:
+        preds_list, hists_list = [], []
+        for i in range(total_samples):
+            p, h = arm_decode(model, quizzes_2d[i], device=device, sampling_mode=sampling_mode)
+            preds_list.append(p)
+            hists_list.append(h)
+        return np.array(preds_list, dtype=np.int64), hists_list
+
+    all_preds: List[np.ndarray] = []
+    all_histories: List[List[Dict]] = []
+
+    for start in range(0, total_samples, batch_size):
+        chunk = quizzes_2d[start : start + batch_size]
+        bsz = len(chunk)
+        board = torch.tensor(chunk, dtype=torch.long, device=device)
+        seq = board.clone()
+        chunk_histories: List[List[Dict]] = [[] for _ in range(bsz)]
+
+        for pos in range(seq_len):
+            needs_pred = (board[:, pos] == 0)
+            next_tokens = board[:, pos].clone()
+
+            if needs_pred.any():
+                logits = model(seq)[:, -1, :].clone()
+                logits[:, 0] = -1e9
+                if logits.shape[-1] > n_size + 1:
+                    logits[:, n_size + 1 :] = -1e9
+
+                probs = torch.softmax(logits, dim=-1)
+                top2_vals, top2_idx = torch.topk(probs, k=2, dim=-1)
+                raw_margins = top2_vals[:, 0] - top2_vals[:, 1]
+
+                pred_idxs = torch.where(needs_pred)[0].tolist()
+                for b in pred_idxs:
+                    if sampling_mode == "multinomial":
+                        val = int(torch.multinomial(probs[b], num_samples=1).item())
+                    else:
+                        val = int(top2_idx[b, 0].item())
+                    board[b, pos] = val
+                    next_tokens[b] = val
+                    chunk_histories[b].append({
+                        "step": int(len(chunk_histories[b]) + 1),
+                        "unmasked_indices": [int(pos)],
+                        "values": [int(val)],
+                        "margins": [round(float(raw_margins[b].item()), 4)],
+                        "board_state": board[b].cpu().numpy().copy().astype(np.int64),
+                    })
+
+            seq = torch.cat([seq, next_tokens.unsqueeze(1)], dim=1)
+
+        all_preds.append(board.cpu().numpy().astype(np.int64))
+        all_histories.extend(chunk_histories)
+        print(f"    [ARM batch {min(start + batch_size, total_samples)}/{total_samples}]", flush=True)
+
+    preds_2d = np.concatenate(all_preds, axis=0) if all_preds else np.empty((0, seq_len), dtype=np.int64)
+    return preds_2d, all_histories
+
+
+def run_final_9x9_experiment(
+    shared_dir: str = ".",
+    device: Optional[str] = None,
+    batch_size: int = 64,
+) -> Dict:
+    """Task #11: Chạy suy luận chính thức 9x9 trên 2 tập standard & hard (4 phương pháp x 3 seeds).
+
+    Xuất kết quả chuẩn Data Contract vào `<shared_dir>/results/final_inference_9x9.pkl`.
+    """
+    from src.models import load_pretrained_mdm, load_pretrained_arm
+    from src.interfaces import validate_step_history
+
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    print("=" * 75)
+    print(f"TASK #11: SUY LUẬN CHÍNH THỨC SUDOKU 9x9 (Device: {device}, Batch Size: {batch_size})")
+    print("=" * 75)
+
+    # 1. Nạp 2 mô hình 9x9
+    mdm_ckpt = os.path.join(shared_dir, "checkpoints", "mdm_9x9_best.pt")
+    arm_ckpt = os.path.join(shared_dir, "checkpoints", "arm_9x9_best.pt")
+    print(f"[*] Nạp TinyMDM từ: {mdm_ckpt}")
+    mdm_model = load_pretrained_mdm(mdm_ckpt, device=device, vocab_size=10, seq_len=81)
+    print(f"[*] Nạp TinyARM từ: {arm_ckpt}")
+    arm_model = load_pretrained_arm(arm_ckpt, device=device, vocab_size=10, seq_len=81)
+
+    datasets_cfg = {
+        "standard": os.path.join(shared_dir, "data", "test_9x9_standard.npz"),
+        "hard": os.path.join(shared_dir, "data", "test_9x9_hard.npz"),
+    }
+    methods = ["arm", "random", "top_prob", "margin"]
+    seeds = [42, 123, 999]
+
+    final_results: Dict = {}
+
+    for split_name, npz_path in datasets_cfg.items():
+        print(f"\n{'#' * 75}")
+        print(f"TẬP TEST: {split_name.upper()} ({npz_path})")
+        print(f"{'#' * 75}")
+
+        data = np.load(npz_path)
+        test_inputs = data["quizzes"].astype(np.int64)
+        test_targets = data["solutions"].astype(np.int64)
+        print(f"  - Shape inputs: {test_inputs.shape}, targets: {test_targets.shape}")
+
+        split_dict: Dict = {
+            "inputs": test_inputs,
+            "targets": test_targets,
+            "arm": {},
+            "random": {},
+            "top_prob": {},
+            "margin": {},
+        }
+
+        for method in methods:
+            print(f"\n>>> Phương pháp: [{method.upper()}] <<<")
+            arm_cached = None
+            for seed in seeds:
+                torch.manual_seed(seed)
+                np.random.seed(seed)
+                if torch.cuda.is_available() and str(device).startswith("cuda"):
+                    torch.cuda.manual_seed_all(seed)
+
+                if method == "arm":
+                    if arm_cached is None:
+                        t0 = time.time()
+                        preds_arr, histories_list = _batched_arm_decode(
+                            model=arm_model,
+                            quizzes_2d=test_inputs,
+                            device=device,
+                            sampling_mode="argmax",
+                            batch_size=batch_size,
+                        )
+                        solve_time = time.time() - t0
+                        arm_cached = (preds_arr, histories_list, solve_time)
+                    else:
+                        preds_arr, histories_list, solve_time = arm_cached
+                else:
+                    t0 = time.time()
+                    preds_arr, histories_list = _batched_adaptive_decode(
+                        model=mdm_model,
+                        quizzes_2d=test_inputs,
+                        strategy=method,
+                        steps=50,
+                        gumbel_scale=0.5,
+                        device=device,
+                        sampling_mode="argmax",
+                        batch_size=batch_size,
+                    )
+                    solve_time = time.time() - t0
+
+                # Kiểm tra tính hợp lệ Data Contract trên mẫu đầu tiên + toàn bộ cấu trúc
+                assert len(histories_list) == len(test_inputs)
+                assert validate_step_history(histories_list[0], seq_len=81), (
+                    f"step_history mẫu 0 của {split_name}/{method}/seed={seed} không hợp lệ!"
+                )
+                req_keys = {"step", "unmasked_indices", "values", "margins", "board_state"}
+                for h_idx, h_item in enumerate(histories_list):
+                    assert len(h_item) > 0 and set(h_item[0].keys()) == req_keys, (
+                        f"step_history mẫu {h_idx} thiếu khóa chuẩn!"
+                    )
+
+                board_acc = np.mean([np.array_equal(p, t) for p, t in zip(preds_arr, test_targets)]) * 100.0
+                cell_acc = np.mean(preds_arr == test_targets) * 100.0
+
+                split_dict[method][seed] = {
+                    "preds": preds_arr,
+                    "histories": histories_list,
+                    "solve_time": float(round(solve_time, 4)),
+                }
+
+                print(
+                    f"  - Seed {seed:3d}: Time={solve_time:6.2f}s "
+                    f"| Board Acc={board_acc:6.2f}% | Cell Acc={cell_acc:6.2f}%"
+                )
+
+        final_results[split_name] = split_dict
+
+    results_dir = os.path.join(shared_dir, "results")
+    os.makedirs(results_dir, exist_ok=True)
+    out_path = os.path.join(results_dir, "final_inference_9x9.pkl")
+    with open(out_path, "wb") as f:
+        pickle.dump(final_results, f)
+
+    print("\n" + "=" * 75)
+    print(f"[OK] Đã lưu kết quả chính thức 9x9 tại: {out_path}")
+    print("=" * 75)
+    return final_results
+
+
 # ---------------------------------------------------------------------------
-# CLI & Unit Test tự động (Kiểm thử Ngày 1-2 & Chạy Task 15)
+# CLI & Unit Test tự động (Kiểm thử Ngày 1-2 & Chạy Task 15 / Task #11)
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Adaptive Inference for Masked Diffusion Models")
     parser.add_argument("--shared_dir", type=str, default=".", help="Thư mục gốc chứa data/, checkpoints/, results/")
-    parser.add_argument("--run_experiment", action="store_true", help="Chạy thực nghiệm Task 15")
+    parser.add_argument("--run_experiment", action="store_true", help="Chạy thực nghiệm Task 15 (Pilot)")
+    parser.add_argument("--run_final_9x9", action="store_true", help="Chạy thực nghiệm Task #11 (Final 9x9)")
+    parser.add_argument("--batch_size", type=int, default=128, help="Batch size cho suy luận 9x9")
     parser.add_argument("--quick_test", action="store_true", help="Chạy nhanh 1 seed (42) trên 20 mẫu")
     parser.add_argument("--unit_test_only", action="store_true", help="Chỉ chạy self-test Ngày 1-2")
-    parser.add_argument("--device", type=str, default="cpu", help="Thiết bị ('cpu' hoặc 'cuda')")
+    parser.add_argument("--device", type=str, default=None, help="Thiết bị ('cpu' hoặc 'cuda', mặc định tự động)")
     args = parser.parse_args()
 
-    # Nếu được yêu cầu chạy experiment hoặc có file pilot và không cấm
-    if args.run_experiment:
+    run_device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+
+    if args.run_final_9x9:
+        run_final_9x9_experiment(
+            shared_dir=args.shared_dir,
+            device=run_device,
+            batch_size=args.batch_size,
+        )
+    elif args.run_experiment:
         run_task15_experiment(
             shared_dir=args.shared_dir,
             quick_test=args.quick_test,
-            device=args.device,
+            device=run_device,
         )
     else:
         from src.interfaces import (
