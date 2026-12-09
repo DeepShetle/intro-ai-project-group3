@@ -115,7 +115,7 @@ def adaptive_decode(
     steps: int = 50,
     gumbel_scale: float = 0.5,
     device: str = "cpu",
-    sampling_mode: str = "argmax",
+    sampling_mode: str = "multinomial",
 ) -> Tuple[np.ndarray, List[Dict]]:
     """Giải mã thích ứng bảng Sudoku bằng Masked Diffusion Model (MDM).
 
@@ -313,6 +313,48 @@ def arm_decode(
     n_size = int(np.sqrt(seq_len))
     step_history: List[Dict] = []
 
+    # TinyARM được train trên chuỗi ghép [quiz, solution] độ dài 2 * seq_len
+    is_prefix_arm = (
+        hasattr(model, "pos_embedding")
+        and getattr(model, "pos_embedding").shape[1] >= 2 * seq_len
+    )
+
+    if is_prefix_arm:
+        seq = x_t.clone()
+        board = x_t[0].clone()
+        for pos in range(seq_len):
+            if board[pos].item() != 0:
+                seq = torch.cat([seq, board[pos].view(1, 1)], dim=1)
+                continue
+
+            pos_logits = model(seq)[0, -1, :].clone()
+            pos_logits[0] = -1e9
+            if pos_logits.shape[0] > n_size + 1:
+                pos_logits[n_size + 1:] = -1e9
+
+            pos_probs = torch.softmax(pos_logits, dim=-1)
+            top2_vals, top2_idx = torch.topk(pos_probs, k=2, dim=-1)
+            raw_margin = float((top2_vals[0] - top2_vals[1]).item())
+
+            if sampling_mode == "multinomial":
+                val = int(torch.multinomial(pos_probs, num_samples=1).item())
+            else:
+                val = int(top2_idx[0].item())
+
+            board[pos] = val
+            seq = torch.cat([seq, torch.tensor([[val]], dtype=torch.long, device=device)], dim=1)
+
+            step_history.append({
+                "step": int(len(step_history) + 1),
+                "unmasked_indices": [int(pos)],
+                "values": [int(val)],
+                "margins": [round(float(raw_margin), 4)],
+                "board_state": board.cpu().numpy().copy().astype(np.int64),
+            })
+
+        pred_board_1d = board.cpu().numpy().astype(np.int64)
+        return pred_board_1d, step_history
+
     for pos in range(seq_len):
         if x_t[0, pos].item() != 0:
             continue
@@ -354,7 +396,7 @@ def run_inference_on_dataset(
     steps: int = 50,
     gumbel_scale: float = 0.5,
     device: str = "cpu",
-    sampling_mode: str = "argmax",
+    sampling_mode: str = "multinomial",
 ) -> Tuple[np.ndarray, List[List[Dict]]]:
     """Chạy suy luận adaptive decoding trên một tập đề bài Sudoku (Batch/Dataset).
 
@@ -717,25 +759,694 @@ def run_task15_experiment(
     return mdm_results, gold_samples
 
 
+@torch.no_grad()
+def _batched_adaptive_decode(
+    model: nn.Module,
+    quizzes_2d: np.ndarray,
+    strategy: str = "margin",
+    steps: int = 50,
+    gumbel_scale: float = 0.5,
+    device: str = "cpu",
+    sampling_mode: str = "multinomial",
+    batch_size: int = 128,
+) -> Tuple[np.ndarray, List[List[Dict]]]:
+    """Chạy adaptive_decode theo mini-batch để tăng tốc forward pass trên tập lớn."""
+    model.eval()
+    model = model.to(device)
+
+    total_samples, seq_len = quizzes_2d.shape
+    n_size = int(np.sqrt(seq_len))
+    all_preds: List[np.ndarray] = []
+    all_histories: List[List[Dict]] = []
+
+    for start in range(0, total_samples, batch_size):
+        chunk = quizzes_2d[start : start + batch_size]
+        bsz = len(chunk)
+        x_t = torch.tensor(chunk, dtype=torch.long, device=device)
+        initial_masks = (x_t == 0).sum(dim=1).tolist()
+        actual_steps_list = [min(steps, m) if m > 0 else 0 for m in initial_masks]
+        max_steps = max(actual_steps_list) if bsz > 0 else 0
+
+        chunk_histories: List[List[Dict]] = [[] for _ in range(bsz)]
+
+        for step_idx in range(max_steps):
+            active_indices = [
+                b for b in range(bsz)
+                if step_idx < actual_steps_list[b] and (x_t[b] == 0).any().item()
+            ]
+            if not active_indices:
+                break
+
+            logits = model(x_t).clone()
+            logits[:, :, 0] = -1e9
+            if logits.shape[-1] > n_size + 1:
+                logits[:, :, n_size + 1 :] = -1e9
+
+            probs = torch.softmax(logits, dim=-1)
+            top2_vals, top2_idx = torch.topk(probs, k=2, dim=-1)
+            top1_prob = top2_vals[:, :, 0]
+            top2_prob = top2_vals[:, :, 1]
+            pred_tokens = top2_idx[:, :, 0]
+            raw_margins = top1_prob - top2_prob
+
+            for b in active_indices:
+                mask_positions = torch.where(x_t[b] == 0)[0]
+                num_masked = len(mask_positions)
+                if num_masked == 0:
+                    continue
+
+                if strategy == "random":
+                    scores = torch.rand(num_masked, device=device)
+                elif strategy == "top_prob":
+                    scores = top1_prob[b, mask_positions]
+                    if gumbel_scale > 0:
+                        scores = scores + gumbel_scale * sample_gumbel(scores.shape, device=device, eps=1e-10)
+                elif strategy == "margin":
+                    scores = raw_margins[b, mask_positions]
+                    if gumbel_scale > 0:
+                        scores = scores + gumbel_scale * sample_gumbel(scores.shape, device=device, eps=1e-10)
+                else:
+                    raise ValueError(f"Chiến lược không hợp lệ: '{strategy}'")
+
+                k = compute_k_unmask(
+                    num_masked=num_masked,
+                    step_idx=step_idx,
+                    actual_steps=actual_steps_list[b],
+                    schedule="linear",
+                )
+                k = min(k, num_masked)
+
+                topk_rel = torch.topk(scores, k=k).indices
+                chosen_indices = mask_positions[topk_rel]
+                if sampling_mode == "multinomial":
+                    chosen_values = torch.multinomial(probs[b, chosen_indices], num_samples=1).squeeze(-1)
+                else:
+                    chosen_values = pred_tokens[b, chosen_indices]
+                chosen_margins = raw_margins[b, chosen_indices]
+
+                x_t[b, chosen_indices] = chosen_values
+                chunk_histories[b].append({
+                    "step": int(len(chunk_histories[b]) + 1),
+                    "unmasked_indices": chosen_indices.cpu().tolist(),
+                    "values": chosen_values.cpu().tolist(),
+                    "margins": [round(float(m), 4) for m in chosen_margins.cpu().tolist()],
+                    "board_state": x_t[b].cpu().numpy().copy().astype(np.int64),
+                })
+
+        all_preds.append(x_t.cpu().numpy().astype(np.int64))
+        all_histories.extend(chunk_histories)
+
+    preds_2d = np.concatenate(all_preds, axis=0) if all_preds else np.empty((0, seq_len), dtype=np.int64)
+    return preds_2d, all_histories
+
+
+@torch.no_grad()
+def _batched_arm_decode(
+    model: nn.Module,
+    quizzes_2d: np.ndarray,
+    device: str = "cpu",
+    sampling_mode: str = "argmax",
+    batch_size: int = 128,
+) -> Tuple[np.ndarray, List[List[Dict]]]:
+    """Chạy arm_decode theo mini-batch cho TinyARM (hỗ trợ prefix [quiz, partial_solution])."""
+    model.eval()
+    model = model.to(device)
+
+    total_samples, seq_len = quizzes_2d.shape
+    n_size = int(np.sqrt(seq_len))
+    is_prefix_arm = (
+        hasattr(model, "pos_embedding")
+        and getattr(model, "pos_embedding").shape[1] >= 2 * seq_len
+    )
+
+    if not is_prefix_arm:
+        preds_list, hists_list = [], []
+        for i in range(total_samples):
+            p, h = arm_decode(model, quizzes_2d[i], device=device, sampling_mode=sampling_mode)
+            preds_list.append(p)
+            hists_list.append(h)
+        return np.array(preds_list, dtype=np.int64), hists_list
+
+    all_preds: List[np.ndarray] = []
+    all_histories: List[List[Dict]] = []
+
+    for start in range(0, total_samples, batch_size):
+        chunk = quizzes_2d[start : start + batch_size]
+        bsz = len(chunk)
+        board = torch.tensor(chunk, dtype=torch.long, device=device)
+        seq = board.clone()
+        chunk_histories: List[List[Dict]] = [[] for _ in range(bsz)]
+
+        for pos in range(seq_len):
+            needs_pred = (board[:, pos] == 0)
+            next_tokens = board[:, pos].clone()
+
+            if needs_pred.any():
+                logits = model(seq)[:, -1, :].clone()
+                logits[:, 0] = -1e9
+                if logits.shape[-1] > n_size + 1:
+                    logits[:, n_size + 1 :] = -1e9
+
+                probs = torch.softmax(logits, dim=-1)
+                top2_vals, top2_idx = torch.topk(probs, k=2, dim=-1)
+                raw_margins = top2_vals[:, 0] - top2_vals[:, 1]
+
+                pred_idxs = torch.where(needs_pred)[0].tolist()
+                for b in pred_idxs:
+                    if sampling_mode == "multinomial":
+                        val = int(torch.multinomial(probs[b], num_samples=1).item())
+                    else:
+                        val = int(top2_idx[b, 0].item())
+                    board[b, pos] = val
+                    next_tokens[b] = val
+                    chunk_histories[b].append({
+                        "step": int(len(chunk_histories[b]) + 1),
+                        "unmasked_indices": [int(pos)],
+                        "values": [int(val)],
+                        "margins": [round(float(raw_margins[b].item()), 4)],
+                        "board_state": board[b].cpu().numpy().copy().astype(np.int64),
+                    })
+
+            seq = torch.cat([seq, next_tokens.unsqueeze(1)], dim=1)
+
+        all_preds.append(board.cpu().numpy().astype(np.int64))
+        all_histories.extend(chunk_histories)
+        print(f"    [ARM batch {min(start + batch_size, total_samples)}/{total_samples}]", flush=True)
+
+    preds_2d = np.concatenate(all_preds, axis=0) if all_preds else np.empty((0, seq_len), dtype=np.int64)
+    return preds_2d, all_histories
+
+
+def run_final_9x9_experiment(
+    shared_dir: str = ".",
+    device: Optional[str] = None,
+    batch_size: int = 64,
+) -> Dict:
+    """Task #11: Chạy suy luận chính thức 9x9 trên 2 tập standard & hard (4 phương pháp x 3 seeds).
+
+    Xuất kết quả chuẩn Data Contract vào `<shared_dir>/results/final_inference_9x9.pkl`.
+    """
+    from src.models import load_pretrained_mdm, load_pretrained_arm
+    from src.interfaces import validate_step_history
+
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    print("=" * 75)
+    print(f"TASK #11: SUY LUẬN CHÍNH THỨC SUDOKU 9x9 (Device: {device}, Batch Size: {batch_size})")
+    print("=" * 75)
+
+    # 1. Nạp 2 mô hình 9x9
+    mdm_ckpt = os.path.join(shared_dir, "checkpoints", "mdm_9x9_best.pt")
+    arm_ckpt = os.path.join(shared_dir, "checkpoints", "arm_9x9_best.pt")
+    print(f"[*] Nạp TinyMDM từ: {mdm_ckpt}")
+    mdm_model = load_pretrained_mdm(mdm_ckpt, device=device, vocab_size=10, seq_len=81)
+    print(f"[*] Nạp TinyARM từ: {arm_ckpt}")
+    arm_model = load_pretrained_arm(arm_ckpt, device=device, vocab_size=10, seq_len=81)
+
+    datasets_cfg = {
+        "standard": os.path.join(shared_dir, "data", "test_9x9_standard.npz"),
+        "hard": os.path.join(shared_dir, "data", "test_9x9_hard.npz"),
+    }
+    method_configs = [
+        ("arm", None),
+        ("mdm_random", "random"),
+        ("mdm_top_prob", "top_prob"),
+        ("mdm_margin", "margin"),
+    ]
+    seeds = [42, 123, 999]
+
+    final_results: Dict = {}
+
+    for split_name, npz_path in datasets_cfg.items():
+        print(f"\n{'#' * 75}")
+        print(f"TẬP TEST: {split_name.upper()} ({npz_path})")
+        print(f"{'#' * 75}")
+
+        data = np.load(npz_path)
+        test_inputs = data["quizzes"].astype(np.int64)
+        test_targets = data["solutions"].astype(np.int64)
+        n_boards = len(test_inputs)
+        print(f"  - Shape inputs: {test_inputs.shape}, targets: {test_targets.shape}")
+
+        split_dict: Dict = {
+            "inputs": test_inputs,
+            "targets": test_targets,
+            "arm": {},
+            "mdm_random": {},
+            "mdm_top_prob": {},
+            "mdm_margin": {},
+        }
+
+        for method_key, mdm_strategy in method_configs:
+            print(f"\n>>> Phương pháp: [{method_key.upper()}] <<<")
+            arm_cached = None
+            for seed in seeds:
+                torch.manual_seed(seed)
+                np.random.seed(seed)
+                if torch.cuda.is_available() and str(device).startswith("cuda"):
+                    torch.cuda.manual_seed_all(seed)
+
+                if method_key == "arm":
+                    if arm_cached is None:
+                        t0 = time.time()
+                        preds_arr, histories_list = _batched_arm_decode(
+                            model=arm_model,
+                            quizzes_2d=test_inputs,
+                            device=device,
+                            sampling_mode="argmax",
+                            batch_size=batch_size,
+                        )
+                        solve_time = time.time() - t0
+                        arm_cached = (preds_arr, histories_list, solve_time)
+                    else:
+                        preds_arr, histories_list, solve_time = arm_cached
+                else:
+                    t0 = time.time()
+                    preds_arr, histories_list = _batched_adaptive_decode(
+                        model=mdm_model,
+                        quizzes_2d=test_inputs,
+                        strategy=mdm_strategy,
+                        steps=50,
+                        gumbel_scale=0.5,
+                        device=device,
+                        sampling_mode="multinomial",
+                        batch_size=batch_size,
+                    )
+                    solve_time = time.time() - t0
+
+                # Kiểm tra tính hợp lệ Data Contract trên mẫu đầu tiên + toàn bộ cấu trúc
+                assert len(histories_list) == n_boards
+                assert validate_step_history(histories_list[0], seq_len=81), (
+                    f"step_history mẫu 0 của {split_name}/{method_key}/seed={seed} không hợp lệ!"
+                )
+                req_keys = {"step", "unmasked_indices", "values", "margins", "board_state"}
+                for h_idx, h_item in enumerate(histories_list):
+                    assert len(h_item) > 0 and set(h_item[0].keys()) == req_keys, (
+                        f"step_history mẫu {h_idx} thiếu khóa chuẩn!"
+                    )
+
+                board_acc = np.mean([np.array_equal(p, t) for p, t in zip(preds_arr, test_targets)]) * 100.0
+                cell_acc = np.mean(preds_arr == test_targets) * 100.0
+
+                split_dict[method_key][seed] = {
+                    "preds": preds_arr,
+                    "histories": histories_list,
+                    "inputs": test_inputs,
+                    "targets": test_targets,
+                    "times": [float(solve_time) / n_boards] * n_boards,
+                    "solve_time": float(round(solve_time, 4)),
+                    "time_sec": float(round(solve_time, 4)),
+                }
+
+                print(
+                    f"  - Seed {seed:3d}: Time={solve_time:6.2f}s "
+                    f"| Board Acc={board_acc:6.2f}% | Cell Acc={cell_acc:6.2f}%"
+                )
+
+        final_results[split_name] = split_dict
+
+    results_dir = os.path.join(shared_dir, "results")
+    os.makedirs(results_dir, exist_ok=True)
+    out_path = os.path.join(results_dir, "final_inference_9x9.pkl")
+    with open(out_path, "wb") as f:
+        pickle.dump(final_results, f)
+
+    print("\n" + "=" * 75)
+    print(f"[OK] Đã lưu kết quả chính thức 9x9 tại: {out_path}")
+    print("=" * 75)
+    return final_results
+
+
+def run_ablation_9x9(
+    shared_dir: str = ".",
+    device: Optional[str] = None,
+    batch_size: int = 128,
+    seed: int = 42,
+) -> Dict:
+    """Task #12: Khảo sát độ nhạy (Ablation Study) cho `gumbel_scale` và `steps` trên 9x9.
+
+    Sử dụng cùng checkpoint `checkpoints/mdm_9x9_best.pt` với chiến lược `margin`
+    (`sampling_mode="multinomial"`) trên cả 2 tập `standard` và `hard`:
+      - Khảo sát `gumbel_scale` in [0.0, 0.1, 0.2, 0.5] (cố định `steps=50`)
+      - Khảo sát `steps` in [10, 20, 50] (cố định `gumbel_scale=0.5`)
+
+    Xuất kết quả chuẩn (kèm danh sách `"runs"` ở cấp ngoài cùng) vào
+    `<shared_dir>/results/ablation_9x9.pkl`.
+    """
+    from src.models import load_pretrained_mdm
+    from src.interfaces import validate_step_history
+
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    print("=" * 75)
+    print(f"TASK #12: ABLATION STUDY 9x9 (Device: {device}, Seed: {seed}, Batch: {batch_size})")
+    print("=" * 75)
+
+    mdm_ckpt = os.path.join(shared_dir, "checkpoints", "mdm_9x9_best.pt")
+    print(f"[*] Nạp TinyMDM từ: {mdm_ckpt}")
+    mdm_model = load_pretrained_mdm(mdm_ckpt, device=device, vocab_size=10, seq_len=81)
+
+    datasets_cfg = {
+        "standard": os.path.join(shared_dir, "data", "test_9x9_standard.npz"),
+        "hard": os.path.join(shared_dir, "data", "test_9x9_hard.npz"),
+    }
+    gumbel_scales = [0.0, 0.1, 0.2, 0.5]
+    step_counts = [10, 20, 50]
+
+    ablation_results: Dict = {}
+    runs_list: List[Dict] = []
+
+    for split_name, npz_path in datasets_cfg.items():
+        print(f"\n{'#' * 75}")
+        print(f"ABLATION TRÊN TẬP: {split_name.upper()} ({npz_path})")
+        print(f"{'#' * 75}")
+
+        data = np.load(npz_path)
+        test_inputs = data["quizzes"].astype(np.int64)
+        test_targets = data["solutions"].astype(np.int64)
+
+        split_res: Dict = {
+            "inputs": test_inputs,
+            "targets": test_targets,
+            "gumbel_scale": {},
+            "steps": {},
+        }
+        method_label = "mdm_margin" if split_name == "standard" else "MDM Margin (Hard)"
+
+        # 1. Khảo sát gumbel_scale (cố định steps=50)
+        print("\n>>> 1. Khảo sát gumbel_scale (steps=50, strategy='margin') <<<")
+        for gs in gumbel_scales:
+            torch.manual_seed(seed)
+            np.random.seed(seed)
+            if torch.cuda.is_available() and str(device).startswith("cuda"):
+                torch.cuda.manual_seed_all(seed)
+
+            t0 = time.time()
+            preds_arr, histories_list = _batched_adaptive_decode(
+                model=mdm_model,
+                quizzes_2d=test_inputs,
+                strategy="margin",
+                steps=50,
+                gumbel_scale=gs,
+                device=device,
+                sampling_mode="multinomial",
+                batch_size=batch_size,
+            )
+            solve_time = time.time() - t0
+            assert validate_step_history(histories_list[0], seq_len=81)
+
+            board_acc = float(np.mean([np.array_equal(p, t) for p, t in zip(preds_arr, test_targets)]) * 100.0)
+            cell_acc = float(np.mean(preds_arr == test_targets) * 100.0)
+
+            split_res["gumbel_scale"][gs] = {
+                "preds": preds_arr,
+                "histories": histories_list,
+                "solve_time": float(round(solve_time, 4)),
+                "board_acc": round(board_acc, 4),
+                "cell_acc": round(cell_acc, 4),
+            }
+            runs_list.append({
+                "method": method_label,
+                "split": split_name,
+                "axis": "gumbel_scale",
+                "gumbel_scale": float(gs),
+                "steps": 50,
+                "sampling_mode": "multinomial",
+                "preds": preds_arr,
+                "targets": test_targets,
+                "inputs": test_inputs,
+                "histories": histories_list,
+                "solve_time": float(round(solve_time, 4)),
+                "time_sec": float(round(solve_time, 4)),
+            })
+            print(
+                f"  - gumbel_scale={gs:4.2f}: Time={solve_time:6.2f}s "
+                f"| Board Acc={board_acc:6.2f}% | Cell Acc={cell_acc:6.2f}%"
+            )
+
+        # 2. Khảo sát steps (cố định gumbel_scale=0.5)
+        print("\n>>> 2. Khảo sát steps (gumbel_scale=0.5, strategy='margin') <<<")
+        for st in step_counts:
+            torch.manual_seed(seed)
+            np.random.seed(seed)
+            if torch.cuda.is_available() and str(device).startswith("cuda"):
+                torch.cuda.manual_seed_all(seed)
+
+            t0 = time.time()
+            preds_arr, histories_list = _batched_adaptive_decode(
+                model=mdm_model,
+                quizzes_2d=test_inputs,
+                strategy="margin",
+                steps=st,
+                gumbel_scale=0.5,
+                device=device,
+                sampling_mode="multinomial",
+                batch_size=batch_size,
+            )
+            solve_time = time.time() - t0
+            assert validate_step_history(histories_list[0], seq_len=81)
+
+            board_acc = float(np.mean([np.array_equal(p, t) for p, t in zip(preds_arr, test_targets)]) * 100.0)
+            cell_acc = float(np.mean(preds_arr == test_targets) * 100.0)
+
+            split_res["steps"][st] = {
+                "preds": preds_arr,
+                "histories": histories_list,
+                "solve_time": float(round(solve_time, 4)),
+                "board_acc": round(board_acc, 4),
+                "cell_acc": round(cell_acc, 4),
+            }
+            runs_list.append({
+                "method": method_label,
+                "split": split_name,
+                "axis": "steps",
+                "gumbel_scale": 0.5,
+                "steps": int(st),
+                "sampling_mode": "multinomial",
+                "preds": preds_arr,
+                "targets": test_targets,
+                "inputs": test_inputs,
+                "histories": histories_list,
+                "solve_time": float(round(solve_time, 4)),
+                "time_sec": float(round(solve_time, 4)),
+            })
+            print(
+                f"  - steps={st:2d}: Time={solve_time:6.2f}s "
+                f"| Board Acc={board_acc:6.2f}% | Cell Acc={cell_acc:6.2f}%"
+            )
+
+        ablation_results[split_name] = split_res
+
+    ablation_results["runs"] = runs_list
+
+    results_dir = os.path.join(shared_dir, "results")
+    os.makedirs(results_dir, exist_ok=True)
+    out_path = os.path.join(results_dir, "ablation_9x9.pkl")
+    with open(out_path, "wb") as f:
+        pickle.dump(ablation_results, f)
+
+    print("\n" + "=" * 75)
+    print(f"[OK] Đã lưu kết quả Ablation 9x9 tại: {out_path} ({len(runs_list)} runs)")
+    print("=" * 75)
+    return ablation_results
+
+
+def extract_gold_demo_samples_9x9(
+    shared_dir: str = ".",
+    seed: int = 42,
+    max_samples: int = 5,
+) -> List[Dict]:
+    """Task #13 (Phần 1): Lọc tối đa 5 bảng Gold Samples 9x9 từ `final_inference_9x9.pkl`.
+
+    Phân bổ cân bằng: 3 mẫu từ `"standard"` + 2 mẫu từ `"hard"` (chỉ lấy bù nếu
+    một tập không đủ ứng viên).
+
+    Ưu tiên theo thứ tự:
+      - Hạng 1 (Nghiêm ngặt): MDM Margin đúng 100% AND MDM Random sai AND ARM sai.
+      - Hạng 2 (Dự phòng): MDM Margin đúng 100% AND (MDM Random sai OR ARM sai).
+      - Hạng 3 (Nếu chưa đủ): Xếp hạng theo độ vượt trội Cell Accuracy của Margin
+        so với max(Random, ARM).
+
+    Xuất kết quả vào `<shared_dir>/results/gold_demo_samples_9x9.pkl`.
+    """
+    results_dir = os.path.join(shared_dir, "results")
+    final_pkl = os.path.join(results_dir, "final_inference_9x9.pkl")
+    if not os.path.isfile(final_pkl):
+        raise FileNotFoundError(
+            f"Không tìm thấy {final_pkl}. Hãy chạy Task #11 (--run_final_9x9) trước!"
+        )
+
+    print("=" * 75)
+    print(f"TASK #13 (PHẦN 1): LỌC {max_samples} GOLD DEMO SAMPLES 9x9 (Seed: {seed})")
+    print("=" * 75)
+
+    with open(final_pkl, "rb") as f:
+        final_results = pickle.load(f)
+
+    tier1_by_split: Dict[str, List[Dict]] = {"standard": [], "hard": []}
+    tier2_by_split: Dict[str, List[Dict]] = {"standard": [], "hard": []}
+    tier3_by_split: Dict[str, List[Tuple[float, float, Dict]]] = {"standard": [], "hard": []}
+
+    for split_name in ("standard", "hard"):
+        if split_name not in final_results:
+            continue
+        split_data = final_results[split_name]
+
+        margin_key = "mdm_margin" if "mdm_margin" in split_data else "margin"
+        top_key = "mdm_top_prob" if "mdm_top_prob" in split_data else "top_prob"
+        rand_key = "mdm_random" if "mdm_random" in split_data else "random"
+        arm_key = "arm"
+
+        inputs_2d = split_data.get("inputs", split_data[margin_key][seed]["inputs"])
+        targets_2d = split_data.get("targets", split_data[margin_key][seed]["targets"])
+
+        m_preds = split_data[margin_key][seed]["preds"]
+        m_hists = split_data[margin_key][seed]["histories"]
+        t_preds = split_data[top_key][seed]["preds"]
+        t_hists = split_data[top_key][seed]["histories"]
+        r_preds = split_data[rand_key][seed]["preds"]
+        r_hists = split_data[rand_key][seed]["histories"]
+        a_preds = split_data[arm_key][seed]["preds"]
+        a_hists = split_data[arm_key][seed]["histories"]
+
+        for idx in range(len(inputs_2d)):
+            target = targets_2d[idx]
+            m_ok = bool(np.array_equal(m_preds[idx], target))
+            r_ok = bool(np.array_equal(r_preds[idx], target))
+            a_ok = bool(np.array_equal(a_preds[idx], target))
+
+            entry = {
+                "sample_idx": int(idx),
+                "test_index": int(idx),
+                "split": split_name,
+                "quiz_1d": inputs_2d[idx],
+                "target_1d": target,
+                "margin_pred": m_preds[idx],
+                "top_prob_pred": t_preds[idx],
+                "random_pred": r_preds[idx],
+                "arm_pred": a_preds[idx],
+                "margin_history": m_hists[idx],
+                "top_prob_history": t_hists[idx],
+                "random_history": r_hists[idx],
+                "arm_history": a_hists[idx],
+            }
+
+            if m_ok and (not r_ok) and (not a_ok):
+                tier1_by_split[split_name].append(entry)
+            elif m_ok and ((not r_ok) or (not a_ok)):
+                tier2_by_split[split_name].append(entry)
+            else:
+                m_cell = float(np.mean(m_preds[idx] == target))
+                r_cell = float(np.mean(r_preds[idx] == target))
+                a_cell = float(np.mean(a_preds[idx] == target))
+                gap = m_cell - max(r_cell, a_cell)
+                tier3_by_split[split_name].append((gap, m_cell, entry))
+
+    # Phân bổ mục tiêu: 3 mẫu standard + 2 mẫu hard (hoặc theo tỷ lệ nếu max_samples != 5)
+    target_counts = {"standard": min(3, max_samples), "hard": max(0, max_samples - 3)}
+    gold_samples: List[Dict] = []
+    chosen_keys = set()
+
+    for sp in ("standard", "hard"):
+        need = target_counts[sp]
+        pool = tier1_by_split[sp] + tier2_by_split[sp]
+        if len(pool) < need:
+            t3_sorted = sorted(tier3_by_split[sp], key=lambda x: (x[0], x[1]), reverse=True)
+            pool.extend([item[2] for item in t3_sorted])
+        for entry in pool[:need]:
+            gold_samples.append(entry)
+            chosen_keys.add((entry["split"], entry["sample_idx"]))
+
+    # Bù nếu một tập không đủ ứng viên
+    if len(gold_samples) < max_samples:
+        fallback_pool: List[Dict] = []
+        for sp in ("standard", "hard"):
+            fallback_pool.extend(tier1_by_split[sp])
+        for sp in ("standard", "hard"):
+            fallback_pool.extend(tier2_by_split[sp])
+        all_t3 = sorted(
+            tier3_by_split["standard"] + tier3_by_split["hard"],
+            key=lambda x: (x[0], x[1]),
+            reverse=True,
+        )
+        fallback_pool.extend([item[2] for item in all_t3])
+        for entry in fallback_pool:
+            if len(gold_samples) >= max_samples:
+                break
+            k = (entry["split"], entry["sample_idx"])
+            if k not in chosen_keys:
+                gold_samples.append(entry)
+                chosen_keys.add(k)
+
+    print(
+        f"[*] Thống kê ứng viên Tier1: standard={len(tier1_by_split['standard'])}, "
+        f"hard={len(tier1_by_split['hard'])} | Tổng chọn={len(gold_samples)}"
+    )
+    for item in gold_samples:
+        m_c = float(np.mean(item["margin_pred"] == item["target_1d"])) * 100.0
+        r_c = float(np.mean(item["random_pred"] == item["target_1d"])) * 100.0
+        a_c = float(np.mean(item["arm_pred"] == item["target_1d"])) * 100.0
+        print(
+            f"  - [{item['split']}] idx={item['sample_idx']:3d} | "
+            f"Margin={m_c:5.1f}% | Random={r_c:5.1f}% | ARM={a_c:5.1f}%"
+        )
+
+    os.makedirs(results_dir, exist_ok=True)
+    out_path = os.path.join(results_dir, "gold_demo_samples_9x9.pkl")
+    with open(out_path, "wb") as f:
+        pickle.dump(gold_samples, f)
+
+    print(f"[OK] Đã lưu {len(gold_samples)} Gold Demo Samples 9x9 tại: {out_path}")
+    print("=" * 75)
+    return gold_samples
+
+
 # ---------------------------------------------------------------------------
-# CLI & Unit Test tự động (Kiểm thử Ngày 1-2 & Chạy Task 15)
+# CLI & Unit Test tự động (Kiểm thử Ngày 1-2 & Chạy Task 15 / Task #11 / #12 / #13)
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Adaptive Inference for Masked Diffusion Models")
     parser.add_argument("--shared_dir", type=str, default=".", help="Thư mục gốc chứa data/, checkpoints/, results/")
-    parser.add_argument("--run_experiment", action="store_true", help="Chạy thực nghiệm Task 15")
+    parser.add_argument("--run_experiment", action="store_true", help="Chạy thực nghiệm Task 15 (Pilot)")
+    parser.add_argument("--run_final_9x9", action="store_true", help="Chạy thực nghiệm Task #11 (Final 9x9)")
+    parser.add_argument("--run_ablation_9x9", action="store_true", help="Chạy thực nghiệm Task #12 (Ablation 9x9)")
+    parser.add_argument("--extract_gold_9x9", action="store_true", help="Chạy Task #13 Phần 1 (Lọc 5 Gold Samples 9x9)")
+    parser.add_argument("--batch_size", type=int, default=128, help="Batch size cho suy luận 9x9")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed cho Ablation / lọc Gold Samples")
     parser.add_argument("--quick_test", action="store_true", help="Chạy nhanh 1 seed (42) trên 20 mẫu")
     parser.add_argument("--unit_test_only", action="store_true", help="Chỉ chạy self-test Ngày 1-2")
-    parser.add_argument("--device", type=str, default="cpu", help="Thiết bị ('cpu' hoặc 'cuda')")
+    parser.add_argument("--device", type=str, default=None, help="Thiết bị ('cpu' hoặc 'cuda', mặc định tự động)")
     args = parser.parse_args()
 
-    # Nếu được yêu cầu chạy experiment hoặc có file pilot và không cấm
-    if args.run_experiment:
+    run_device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+
+    if args.run_final_9x9:
+        run_final_9x9_experiment(
+            shared_dir=args.shared_dir,
+            device=run_device,
+            batch_size=args.batch_size,
+        )
+    elif args.run_ablation_9x9:
+        run_ablation_9x9(
+            shared_dir=args.shared_dir,
+            device=run_device,
+            batch_size=args.batch_size,
+            seed=args.seed,
+        )
+    elif args.extract_gold_9x9:
+        extract_gold_demo_samples_9x9(
+            shared_dir=args.shared_dir,
+            seed=args.seed,
+            max_samples=5,
+        )
+    elif args.run_experiment:
         run_task15_experiment(
             shared_dir=args.shared_dir,
             quick_test=args.quick_test,
-            device=args.device,
+            device=run_device,
         )
     else:
         from src.interfaces import (
