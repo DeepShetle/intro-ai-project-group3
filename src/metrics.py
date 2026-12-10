@@ -2932,6 +2932,18 @@ FINAL_9X9_METHOD_ORDER = [
     ("ac3", "CSP - AC-3", "#16a085"),
 ]
 
+METHOD_KEY_ALIASES_9X9 = {
+    "random": "mdm_random",
+    "top_prob": "mdm_top_prob",
+    "margin": "mdm_margin",
+}
+
+
+def _canonical_9x9_method_key(method_name: str) -> str:
+    """Chuẩn hóa alias tên phương pháp TV3 ('random'/'top_prob'/'margin' -> 'mdm_*')."""
+    key = str(method_name)
+    return METHOD_KEY_ALIASES_9X9.get(key, key)
+
 
 def _load_pickle_or_dict(source: Union[str, Dict[str, Any]]) -> Any:
     if isinstance(source, str):
@@ -3116,8 +3128,11 @@ def evaluate_final_inference_9x9(
         split_targets_default = split_data.get("targets", None) if isinstance(split_data, dict) else None
         split_inputs_default = split_data.get("inputs", None) if isinstance(split_data, dict) else None
 
-        for method, seed_map in split_data.items():
+        for raw_method, seed_map in split_data.items():
             if not isinstance(seed_map, dict):
+                continue
+            method = _canonical_9x9_method_key(raw_method)
+            if method in methods_agg and str(raw_method) != method:
                 continue
             seed_runs: List[Dict[str, Any]] = []
             methods_by_seed[method] = {}
@@ -3237,7 +3252,7 @@ def evaluate_ablation_9x9(
                                 "method": m_lbl,
                                 "split": split_name,
                                 "axis": "steps",
-                                "gumbel_scale": 0.5,
+                                "gumbel_scale": float(entry.get("gumbel_scale", 0.0)),
                                 "steps": int(st_val),
                                 "sampling_mode": entry.get("sampling_mode", "multinomial"),
                                 "preds": entry["preds"],
@@ -3710,7 +3725,7 @@ def export_final_9x9_deliverables(
     fig2 = plot_fig2_easy_to_hard_generalization(std_merged, hard_merged, save_prefix=os.path.join(output_dir, "fig2_easy_to_hard_generalization"))
 
     std_bins = inf_eval.get("margin_bins", {}).get("standard", {})
-    margin_bin_target = std_bins.get("mdm_margin") or (next(iter(std_bins.values())) if std_bins else {})
+    margin_bin_target = std_bins.get("mdm_margin") or std_bins.get("margin") or {}
     fig3 = plot_fig3_margin_vs_accuracy_9x9(margin_bin_target, save_prefix=os.path.join(output_dir, "fig3_margin_vs_accuracy_9x9"))
     fig4 = plot_fig4_ablation_9x9(ablation_eval, save_prefix=os.path.join(output_dir, "fig4_ablation_9x9")) if ablation_eval else {}
 

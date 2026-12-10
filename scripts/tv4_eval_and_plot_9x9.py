@@ -224,7 +224,10 @@ def plot_fig2_easy_to_hard(
         )
         delta = hh_val - hs_val
         top_y = max(hs_val + std_s[idx], hh_val + hard_s[idx]) + 7.2
-        badge_color = "#1e8449" if abs(delta) < 1e-6 else ("#c0392b" if delta < -25 else "#7f8c8d")
+        if abs(delta) < 1e-6:
+            badge_color = "#1e8449" if hs_val >= 50.0 else "#64748b"
+        else:
+            badge_color = "#c0392b" if delta < -25 else "#7f8c8d"
         ax.text(
             x[idx], min(top_y, 112.5),
             f"Δ={delta:+.1f}%",
@@ -261,12 +264,22 @@ def plot_fig3_margin_vs_accuracy(
     ax_l.grid(axis="y", linestyle="--", alpha=0.4)
     ax_l.legend(loc="upper left", fontsize=9.5)
 
-    for b, cnt in zip(bars_l, counts):
+    for b_idx, (b, cnt) in enumerate(zip(bars_l, counts)):
         h = b.get_height()
-        ax_l.text(
-            b.get_x() + b.get_width() / 2.0, h + 1.8,
-            f"{h:.1f}%\n(n={cnt})", ha="center", va="bottom", fontsize=8, fontweight="bold",
-        )
+        cx = b.get_x() + b.get_width() / 2.0
+        if b_idx < len(accs) - 1 and (accs[b_idx + 1] - h) > 20.0:
+            ax_l.annotate(
+                f"{h:.1f}%\n(n={cnt})",
+                (cx, h),
+                xytext=(-14, 10),
+                textcoords="offset points",
+                ha="right", va="bottom", fontsize=8, fontweight="bold",
+            )
+        else:
+            ax_l.text(
+                cx, h + 4.8,
+                f"{h:.1f}%\n(n={cnt})", ha="center", va="bottom", fontsize=8, fontweight="bold",
+            )
 
     # Panel phải: High Margin (>= 0.5) vs Low Margin (< 0.2) trên các phương pháp học sâu
     m_labels, hi_m, hi_s, lo_m, lo_s = [], [], [], [], []
@@ -344,8 +357,14 @@ def plot_fig4_ablation_study(
         es = [_extract_metric_pair(param_map[x], "board_accuracy_pct", as_percentage=True)[1] for x in xs]
         ax_l.errorbar(xs, ys, yerr=es, marker=mk, linewidth=2.2, markersize=7, capsize=4, color=col, label=lbl)
         for xv, yv in zip(xs, ys):
-            ax_l.annotate(f"{yv:.1f}%", (xv, yv), textcoords="offset points", xytext=(0, 7), ha="center", fontsize=8, fontweight="bold")
+            ax_l.annotate(f"{yv:.1f}%", (xv, yv), textcoords="offset points", xytext=(6, 6), ha="left", fontsize=8, fontweight="bold")
 
+    all_gs_xs = [float(x) for pm in by_gumbel.values() for x in pm.keys()]
+    if all_gs_xs:
+        x_span = max(all_gs_xs) - min(all_gs_xs)
+        pad_l = max(0.025, x_span * 0.06)
+        pad_r = max(0.065, x_span * 0.14)
+        ax_l.set_xlim(min(all_gs_xs) - pad_l, max(all_gs_xs) + pad_r)
     ax_l.set_title("Ảnh hưởng của Gumbel Noise Scale (steps = 50)", fontsize=11.5, fontweight="bold")
     ax_l.set_xlabel("gumbel_scale (γ)", fontsize=10.5, fontweight="bold")
     ax_l.set_ylabel("Board Accuracy (%)", fontsize=10.5, fontweight="bold")
@@ -363,7 +382,13 @@ def plot_fig4_ablation_study(
         for xv, yv in zip(xs, ys):
             ax_r.annotate(f"{yv:.1f}%", (xv, yv), textcoords="offset points", xytext=(0, 7), ha="center", fontsize=8, fontweight="bold")
 
-    ax_r.set_title("Ảnh hưởng của số bước giải mã (gumbel_scale = 0.5)", fontsize=11.5, fontweight="bold")
+    step_gs_vals = sorted({
+        float(r["gumbel_scale"])
+        for r in ablation_summary.get("runs", [])
+        if r.get("axis") == "steps" and r.get("gumbel_scale") is not None
+    })
+    steps_gs_label = f"{step_gs_vals[0]:.1f}" if len(step_gs_vals) == 1 else "0.0"
+    ax_r.set_title(f"Ảnh hưởng của số bước giải mã (gumbel_scale = {steps_gs_label})", fontsize=11.5, fontweight="bold")
     ax_r.set_xlabel("Số bước lấy mẫu (steps)", fontsize=10.5, fontweight="bold")
     ax_r.set_ylabel("Board Accuracy (%)", fontsize=10.5, fontweight="bold")
     ax_r.set_ylim(0, 110)
@@ -735,6 +760,20 @@ def run_edge_case_checks() -> None:
     assert 0.0 in eval_nested["by_gumbel_scale"]["mdm_margin"]
     assert 10 in eval_nested["by_steps"]["mdm_margin"]
 
+    # Trường hợp 4: schema khóa alias cũ của TV3 ('random', 'top_prob', 'margin') -> tự chuẩn hóa về 'mdm_*'
+    alias_inf = {
+        "standard": {
+            "inputs": inputs,
+            "targets": targets,
+            "margin": {
+                42: {"preds": targets.copy(), "histories": mid_hist, "solve_time": 0.2},
+            },
+        }
+    }
+    eval_alias = evaluate_final_inference_9x9(alias_inf, splits=("standard",))
+    assert "mdm_margin" in eval_alias["by_split"]["standard"]["aggregated"]
+    assert "mdm_margin" in eval_alias["margin_bins"]["standard"]
+
 
 def run_evaluation_and_plotting(
     inference_pkl: str,
@@ -777,7 +816,11 @@ def run_evaluation_and_plotting(
         std_merged, hard_merged, save_prefix=os.path.join(output_dir, "fig2_easy_to_hard")
     )
     std_bins = inf_eval.get("margin_bins", {}).get("standard", {})
-    target_bins = std_bins.get("mdm_margin") or (next(iter(std_bins.values())) if std_bins else {})
+    target_bins = std_bins.get("mdm_margin") or std_bins.get("margin")
+    if not target_bins:
+        raise ValueError(
+            f"Không tìm thấy dữ liệu margin_bins cho 'mdm_margin'/'margin' (các khóa hiện có: {list(std_bins.keys())})."
+        )
     fig3 = plot_fig3_margin_vs_accuracy(
         target_bins, std_inf_agg, save_prefix=os.path.join(output_dir, "fig3_margin_vs_accuracy")
     )
