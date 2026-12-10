@@ -113,7 +113,7 @@ def adaptive_decode(
     quiz_1d: np.ndarray,
     strategy: str = "margin",
     steps: int = 50,
-    gumbel_scale: float = 0.5,
+    gumbel_scale: float = 0.0,
     device: str = "cpu",
     sampling_mode: str = "multinomial",
 ) -> Tuple[np.ndarray, List[Dict]]:

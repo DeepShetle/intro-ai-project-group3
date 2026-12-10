@@ -739,11 +739,13 @@ def aggregate_multi_seed_results(seed_results: List[Dict[str, Any]]) -> Dict[str
                 continue
             val = res[key]
             if isinstance(val, (int, float, np.number)) and not isinstance(val, bool):
-                vals.append(float(val))
+                fval = float(val)
+                if np.isfinite(fval):
+                    vals.append(fval)
 
         if vals:
             mean_val = float(np.mean(vals))
-            std_val = float(np.std(vals))
+            std_val = float(np.std(vals)) if len(vals) > 1 else 0.0
             summary = MetricSummary(mean=mean_val, std=std_val, raw=vals)
 
             aggregated[key] = summary
@@ -1127,20 +1129,28 @@ def plot_margin_vs_accuracy(
 # ===========================================================================
 
 def _safe_json_serialize(obj: Any) -> Any:
-    """Chuyển đổi các đối tượng Numpy, MetricSummary sang kiểu chuẩn JSON."""
+    """Chuyển đổi các đối tượng Numpy, MetricSummary sang kiểu chuẩn JSON (không NaN/Inf)."""
+    if obj is None or isinstance(obj, (bool, str)):
+        return obj
     if hasattr(obj, "to_dict"):
-        return obj.to_dict()
-    elif isinstance(obj, np.ndarray):
-        return obj.tolist()
-    elif isinstance(obj, (np.integer, np.int64, np.int32)):
+        return _safe_json_serialize(obj.to_dict())
+    if isinstance(obj, (int, np.integer)):
         return int(obj)
-    elif isinstance(obj, (np.floating, np.float64, np.float32)):
-        return float(obj)
-    elif hasattr(obj, "mean") and hasattr(obj, "std"):
-        return {"mean": float(obj.mean), "std": float(obj.std)}
-    elif isinstance(obj, dict):
+    if isinstance(obj, (float, np.floating)):
+        fval = float(obj)
+        return fval if np.isfinite(fval) else 0.0
+    if isinstance(obj, np.ndarray):
+        return _safe_json_serialize(obj.tolist())
+    if hasattr(obj, "mean") and hasattr(obj, "std"):
+        m_val = float(obj.mean)
+        s_val = float(obj.std)
+        return {
+            "mean": m_val if np.isfinite(m_val) else 0.0,
+            "std": s_val if np.isfinite(s_val) else 0.0,
+        }
+    if isinstance(obj, dict):
         return {str(k): _safe_json_serialize(v) for k, v in obj.items()}
-    elif isinstance(obj, (list, tuple)):
+    if isinstance(obj, (list, tuple)):
         return [_safe_json_serialize(x) for x in obj]
     return str(obj)
 
@@ -2922,6 +2932,18 @@ FINAL_9X9_METHOD_ORDER = [
     ("ac3", "CSP - AC-3", "#16a085"),
 ]
 
+METHOD_KEY_ALIASES_9X9 = {
+    "random": "mdm_random",
+    "top_prob": "mdm_top_prob",
+    "margin": "mdm_margin",
+}
+
+
+def _canonical_9x9_method_key(method_name: str) -> str:
+    """Chuẩn hóa alias tên phương pháp TV3 ('random'/'top_prob'/'margin' -> 'mdm_*')."""
+    key = str(method_name)
+    return METHOD_KEY_ALIASES_9X9.get(key, key)
+
 
 def _load_pickle_or_dict(source: Union[str, Dict[str, Any]]) -> Any:
     if isinstance(source, str):
@@ -3052,7 +3074,7 @@ def check_input_target_sync(
             sync_report[split] = False
             continue
 
-        # Lấy 1 seed đầu tiên của method đầu tiên trong inf_split để đối chiếu
+        # Lấy targets/inputs từ seed đầu tiên hoặc trực tiếp từ cấp split
         sample_entry = None
         for m_dict in inf_split.values():
             if isinstance(m_dict, dict):
@@ -3063,14 +3085,20 @@ def check_input_target_sync(
             if sample_entry is not None:
                 break
 
-        if sample_entry is None:
+        inf_targets = sample_entry["targets"] if sample_entry is not None else inf_split.get("targets")
+        inf_inputs = (
+            sample_entry.get("inputs", inf_split.get("inputs"))
+            if sample_entry is not None
+            else inf_split.get("inputs")
+        )
+        if inf_targets is None:
             sync_report[split] = False
             continue
 
-        targets_match = np.array_equal(np.asarray(csp_split["targets"]), np.asarray(sample_entry["targets"]))
+        targets_match = np.array_equal(np.asarray(csp_split["targets"]), np.asarray(inf_targets))
         inputs_match = True
-        if "inputs" in csp_split and "inputs" in sample_entry:
-            inputs_match = np.array_equal(np.asarray(csp_split["inputs"]), np.asarray(sample_entry["inputs"]))
+        if "inputs" in csp_split and inf_inputs is not None:
+            inputs_match = np.array_equal(np.asarray(csp_split["inputs"]), np.asarray(inf_inputs))
         sync_report[split] = bool(targets_match and inputs_match)
 
     return sync_report
@@ -3097,22 +3125,38 @@ def evaluate_final_inference_9x9(
         methods_by_seed: Dict[str, Dict[Any, Dict[str, Any]]] = {}
         margin_bins_by_split[split] = {}
 
-        for method, seed_map in split_data.items():
+        split_targets_default = split_data.get("targets", None) if isinstance(split_data, dict) else None
+        split_inputs_default = split_data.get("inputs", None) if isinstance(split_data, dict) else None
+
+        for raw_method, seed_map in split_data.items():
             if not isinstance(seed_map, dict):
+                continue
+            method = _canonical_9x9_method_key(raw_method)
+            if method in methods_agg and str(raw_method) != method:
                 continue
             seed_runs: List[Dict[str, Any]] = []
             methods_by_seed[method] = {}
             all_histories_for_bins: List[List[Dict]] = []
             all_targets_for_bins: List[np.ndarray] = []
 
-            for seed in sorted(seed_map.keys()):
+            sorted_seeds = sorted(
+                seed_map.keys(),
+                key=lambda x: (0, int(x)) if isinstance(x, (int, np.integer)) or str(x).isdigit() else (1, str(x)),
+            )
+            for seed in sorted_seeds:
                 entry = seed_map[seed]
+                if not isinstance(entry, dict) or "preds" not in entry:
+                    continue
                 preds = np.asarray(entry["preds"])
-                targets = np.asarray(entry["targets"])
-                inputs = np.asarray(entry["inputs"]) if "inputs" in entry and entry["inputs"] is not None else None
+                raw_targets = entry.get("targets", split_targets_default)
+                if raw_targets is None:
+                    continue
+                targets = np.asarray(raw_targets)
+                raw_inputs = entry.get("inputs", split_inputs_default)
+                inputs = np.asarray(raw_inputs) if raw_inputs is not None else None
                 histories = entry.get("histories", None)
 
-                raw_times = entry.get("times", entry.get("solve_time", 0.0))
+                raw_times = entry.get("times", entry.get("solve_time", entry.get("time_sec", 0.0)))
                 if isinstance(raw_times, (list, tuple, np.ndarray)):
                     avg_time = float(np.mean(raw_times)) if len(raw_times) > 0 else 0.0
                 else:
@@ -3177,42 +3221,98 @@ def evaluate_ablation_9x9(
         if "runs" in raw and isinstance(raw["runs"], list):
             records = raw["runs"]
         else:
-            # Chuyển dict phẳng hoặc lồng nhau thành list records
-            for k, v in raw.items():
-                if isinstance(v, dict) and "preds" in v and "targets" in v:
-                    rec = dict(v)
-                    if isinstance(k, tuple) and len(k) >= 3:
-                        rec.setdefault("method", k[0])
-                        rec.setdefault("gumbel_scale", k[1])
-                        rec.setdefault("steps", k[2])
-                        if len(k) >= 4:
-                            rec.setdefault("sampling_mode", k[3])
-                    records.append(rec)
-                elif isinstance(v, dict) and "board_accuracy_pct" in v:
-                    records.append(dict(v))
+            # Hỗ trợ schema lồng theo split của TV3: raw[split]["gumbel_scale"|"steps"][param]
+            for split_name in ("standard", "hard"):
+                sp_obj = raw.get(split_name)
+                if not isinstance(sp_obj, dict):
+                    continue
+                sp_inputs = sp_obj.get("inputs")
+                sp_targets = sp_obj.get("targets")
+                m_lbl = "mdm_margin" if split_name == "standard" else "MDM Margin (Hard)"
+                if isinstance(sp_obj.get("gumbel_scale"), dict):
+                    for gs_val, entry in sp_obj["gumbel_scale"].items():
+                        if isinstance(entry, dict) and "preds" in entry and sp_targets is not None:
+                            records.append({
+                                "method": m_lbl,
+                                "split": split_name,
+                                "axis": "gumbel_scale",
+                                "gumbel_scale": float(gs_val),
+                                "steps": 50,
+                                "sampling_mode": entry.get("sampling_mode", "multinomial"),
+                                "preds": entry["preds"],
+                                "targets": sp_targets,
+                                "inputs": sp_inputs,
+                                "histories": entry.get("histories"),
+                                "solve_time": entry.get("solve_time", entry.get("time_sec", 0.0)),
+                            })
+                if isinstance(sp_obj.get("steps"), dict):
+                    for st_val, entry in sp_obj["steps"].items():
+                        if isinstance(entry, dict) and "preds" in entry and sp_targets is not None:
+                            records.append({
+                                "method": m_lbl,
+                                "split": split_name,
+                                "axis": "steps",
+                                "gumbel_scale": float(entry.get("gumbel_scale", 0.0)),
+                                "steps": int(st_val),
+                                "sampling_mode": entry.get("sampling_mode", "multinomial"),
+                                "preds": entry["preds"],
+                                "targets": sp_targets,
+                                "inputs": sp_inputs,
+                                "histories": entry.get("histories"),
+                                "solve_time": entry.get("solve_time", entry.get("time_sec", 0.0)),
+                            })
+            if not records:
+                # Chuyển dict phẳng hoặc tuple-key thành list records
+                for k, v in raw.items():
+                    if isinstance(v, dict) and "preds" in v and "targets" in v:
+                        rec = dict(v)
+                        if isinstance(k, tuple) and len(k) >= 3:
+                            rec.setdefault("method", k[0])
+                            rec.setdefault("gumbel_scale", k[1])
+                            rec.setdefault("steps", k[2])
+                            if len(k) >= 4:
+                                rec.setdefault("sampling_mode", k[3])
+                        records.append(rec)
+                    elif isinstance(v, dict) and "board_accuracy_pct" in v:
+                        records.append(dict(v))
 
     evaluated_runs: List[Dict[str, Any]] = []
     for rec in records:
         method = rec.get("method", rec.get("strategy", "mdm_margin"))
+        split_name = rec.get("split", "hard" if "hard" in str(method).lower() else "standard")
+        axis_name = rec.get("axis", None)
         gumbel_scale = rec.get("gumbel_scale", 0.5)
         steps = rec.get("steps", 50)
         sampling_mode = rec.get("sampling_mode", "multinomial")
 
         if "preds" in rec and "targets" in rec:
+            preds_arr = np.asarray(rec["preds"])
+            targets_arr = np.asarray(rec["targets"])
             m_eval = evaluate_predictions(
-                preds_2d=np.asarray(rec["preds"]),
-                targets_2d=np.asarray(rec["targets"]),
+                preds_2d=preds_arr,
+                targets_2d=targets_arr,
                 histories=rec.get("histories", None),
                 inputs_2d=np.asarray(rec["inputs"]) if rec.get("inputs") is not None else None,
                 n_size=n_size,
                 box_r=box_r,
                 box_c=box_c,
             )
+            n_items = len(targets_arr)
         else:
             m_eval = dict(rec)
+            n_items = int(rec.get("num_samples", 1))
+
+        raw_t = rec.get("times", rec.get("solve_time", rec.get("time_sec", 0.0)))
+        if isinstance(raw_t, (list, tuple, np.ndarray)):
+            avg_time = float(np.mean(raw_t)) if len(raw_t) > 0 else 0.0
+        else:
+            total_t = float(raw_t)
+            avg_time = total_t / n_items if n_items > 0 else total_t
 
         evaluated_runs.append({
             "method": str(method),
+            "split": str(split_name),
+            "axis": str(axis_name) if axis_name is not None else None,
             "gumbel_scale": float(gumbel_scale) if gumbel_scale is not None else None,
             "steps": int(steps) if steps is not None else None,
             "sampling_mode": str(sampling_mode),
@@ -3220,22 +3320,24 @@ def evaluate_ablation_9x9(
             "valid_solution_rate_pct": float(m_eval.get("valid_solution_rate_pct", 0.0)),
             "blank_cell_accuracy_pct": float(m_eval.get("blank_cell_accuracy_pct", m_eval.get("cell_accuracy_pct", 0.0))),
             "avg_constraint_violations": float(m_eval.get("avg_constraint_violations", 0.0)),
+            "solve_time_per_board": float(avg_time),
         })
 
-    # Nếu raw đã có sẵn summary dạng gumbel_scale / steps thì giữ nguyên hoặc tổng hợp từ evaluated_runs
-    gumbel_summary: Dict[str, Dict[float, Dict[str, Any]]] = {}
-    steps_summary: Dict[str, Dict[int, Dict[str, Any]]] = {}
-    sampling_summary: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    # Tách riêng theo trục khảo sát `axis` (nếu có) để tránh trộn kết quả giữa gumbel_scale và steps
+    gumbel_summary: Dict[str, Dict[float, List[Dict[str, Any]]]] = {}
+    steps_summary: Dict[str, Dict[int, List[Dict[str, Any]]]] = {}
+    sampling_summary: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
 
     for run in evaluated_runs:
         m = run["method"]
+        ax = run["axis"]
         gs = run["gumbel_scale"]
         st = run["steps"]
         sm = run["sampling_mode"]
 
-        if gs is not None:
+        if gs is not None and ax in (None, "gumbel_scale"):
             gumbel_summary.setdefault(m, {}).setdefault(gs, []).append(run)
-        if st is not None:
+        if st is not None and ax in (None, "steps"):
             steps_summary.setdefault(m, {}).setdefault(st, []).append(run)
         sampling_summary.setdefault(m, {}).setdefault(sm, []).append(run)
 
@@ -3623,7 +3725,7 @@ def export_final_9x9_deliverables(
     fig2 = plot_fig2_easy_to_hard_generalization(std_merged, hard_merged, save_prefix=os.path.join(output_dir, "fig2_easy_to_hard_generalization"))
 
     std_bins = inf_eval.get("margin_bins", {}).get("standard", {})
-    margin_bin_target = std_bins.get("mdm_margin") or (next(iter(std_bins.values())) if std_bins else {})
+    margin_bin_target = std_bins.get("mdm_margin") or std_bins.get("margin") or {}
     fig3 = plot_fig3_margin_vs_accuracy_9x9(margin_bin_target, save_prefix=os.path.join(output_dir, "fig3_margin_vs_accuracy_9x9"))
     fig4 = plot_fig4_ablation_9x9(ablation_eval, save_prefix=os.path.join(output_dir, "fig4_ablation_9x9")) if ablation_eval else {}
 
