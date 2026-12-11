@@ -1,7 +1,10 @@
-torch
-numpy
-transformers
-gradio
-tqdm
-matplotlib
-ipywidgets
+# Core Deep Learning & Numerical Computing (Python 3.10+ & Google Colab compatible)
+torch>=2.0.0
+numpy>=1.24.0
+scipy>=1.10.0
+pandas>=2.0.0
+
+# Visualization & Interactive Notebook Demo
+matplotlib>=3.7.0
+ipywidgets>=8.0.0
+ipython>=8.12.0
