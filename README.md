@@ -51,7 +51,7 @@ Toàn bộ số liệu dưới đây được trích xuất trực tiếp từ `
 - `results/fig1_accuracy_comparison.png` — So sánh độ chính xác 7 phương pháp trên Standard & Hard 9×9.
 - `results/fig2_easy_to_hard.png` — Phân tích suy giảm hiệu năng Easy-to-Hard.
 - `results/fig3_margin_vs_accuracy.png` — Hiệu chuẩn Margin Confidence vs. Cell Accuracy.
-- `results/fig4_ablation_study.png` — Ablation Study theo `gumbel_scale`, `steps` và `sampling_mode`.
+- `results/fig4_ablation_study.png` — Ablation Study theo `gumbel_scale` và `steps`.
 
 ---
 

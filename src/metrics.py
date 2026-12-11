@@ -41,6 +41,7 @@ import glob
 import json
 import time
 import pickle
+import tempfile
 import argparse
 
 # Tự động cấu hình môi trường hiển thị và nạp thư viện
@@ -56,7 +57,7 @@ except Exception:
 if "/tmp/pyexpat_fix" not in sys.path and os.path.exists("/tmp/pyexpat_fix"):
     sys.path.insert(0, "/tmp/pyexpat_fix")
 if "MPLCONFIGDIR" not in os.environ:
-    os.environ["MPLCONFIGDIR"] = "/tmp/mplconfig"
+    os.environ["MPLCONFIGDIR"] = os.path.join(tempfile.gettempdir(), "mplconfig")
 
 _uv_archives = glob.glob(os.path.expanduser("~/.cache/uv/archive-v0/*"))
 for _d in _uv_archives:

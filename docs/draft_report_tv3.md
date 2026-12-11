@@ -101,7 +101,7 @@ Module suy luận của TV3 trong `src/inference.py` hiện thực hóa đầy �
 
 - **Hàm `sample_gumbel(shape, device="cpu", eps=1e-10)`:** Sinh nhiễu phân phối Gumbel chuẩn bằng công thức nghịch đảo $-\ln(-\ln(U + \epsilon) + \epsilon)$ với $U \sim \mathcal{U}(0, 1)$.
 - **Hàm `compute_k_unmask(num_masked, step_idx, actual_steps, schedule="linear")`:** Tính số lượng ô $K$ cần mở khóa tại mỗi bước theo lịch trình tuyến tính, đảm bảo $K \in [1, \text{num\_masked}]$ và giải phóng toàn bộ ô còn lại ở bước cuối.
-- **Hàm `adaptive_decode(model, quiz_1d, strategy="margin", steps=50, gumbel_scale=0.5, device="cpu", sampling_mode="multinomial")`:**
+- **Hàm `adaptive_decode(model, quiz_1d, strategy="margin", steps=50, gumbel_scale=0.0, device="cpu", sampling_mode="multinomial")`:**
   - Chạy trong ngữ cảnh `@torch.no_grad()` và `model.eval()`.
   - Số bước giải mã thực tế `actual_steps = min(steps, initial_masks)` (mặc định `steps=50`).
   - Tại mỗi bước: ép `logits[:, 0] = -1e9` để **triệt tiêu hoàn toàn** xác suất dự đoán lại token `[MASK] = 0` (đồng thời ép `-1e9` cho các token $> N$ nếu kích thước từ điển lớn hơn $N+1$), sau đó tính `probs = torch.softmax(logits, dim=-1)` và lấy `top2` bằng `torch.topk(probs, k=2, dim=-1)`.
@@ -123,7 +123,7 @@ Trong giai đoạn Pilot trên lưới Sudoku $6 \times 6$ (`sudoku_pilot.npz`, 
 | **MDM - Top Probability** | **99.83%** | 99.97% |
 | **MDM - Top Prob. Margin** | **99.83%** | 99.97% |
 
-**Nhận xét khoa học:** Dù `MDM-Margin` và `MDM-Top Prob` đã vượt `MDM-Random` (đặc biệt ở các mẫu *Gold Demo* như mẫu số `68`, `69`, `137` nơi Margin đúng $100\%$ còn Random sai), không gian tìm kiếm của Sudoku $6 \times 6$ quá nhỏ khiến mô hình Transformer $6\text{M}$ tham số dễ dàng hội tụ gần như bão hòa ($\approx 99.3\% - 99.8\%$). Hiện tượng **chạm trần (*Ceiling Effect*)** này làm lu mờ khoảng cách hiệu năng thực sự giữa các chiến lược giải mã thích ứng.
+**Nhận xét khoa học:** Dù `MDM-Margin` và `MDM-Top Prob` đã vượt `MDM-Random` (đặc biệt ở các mẫu *Gold Demo* như mẫu số `68`, `69`, `137` nơi Margin đúng $100\%$ còn Random sai), không gian tìm kiếm của Sudoku $6 \times 6$ quá nhỏ khiến mô hình Transformer `TinyMDM` ($4.76\text{M}$ tham số) dễ dàng hội tụ gần như bão hòa ($\approx 99.3\% - 99.8\%$). Hiện tượng **chạm trần (*Ceiling Effect*)** này làm lu mờ khoảng cách hiệu năng thực sự giữa các chiến lược giải mã thích ứng.
 
 Do đó, nhóm nâng cấp toàn bộ thực nghiệm chính thức lên bộ **Sudoku $9 \times 9$** trích xuất từ bộ dữ liệu 3 triệu câu đố của Radcliffe (2020), phân tách thành 2 tập kiểm thử độc lập theo chuẩn độ khó của Shah et al. (2024):
 - **`Standard` (`test_9x9_standard.npz` — 500 bảng):** Tập các câu đố giải được bằng 7 chiến lược suy luận logic cố định, có nghiệm duy nhất.
@@ -132,25 +132,30 @@ Do đó, nhóm nâng cấp toàn bộ thực nghiệm chính thức lên bộ **
 ### 3.2.3. Thiết kế Thực nghiệm & Khung Ablation Study $9 \times 9$
 
 1. **Thực nghiệm chính thức (`run_final_9x9_experiment` — Task #11):**
-   - Đánh giá 4 phương pháp học sâu (`arm`, `random`, `top_prob`, `margin`) trên cả 2 tập `Standard` và `Hard` (mỗi tập 500 bảng, không xáo trộn).
-   - Chạy lặp lại qua **3 random seeds cố định `[42, 123, 999]`** để tính trung bình ($\text{mean}$) và độ lệch chuẩn ($\text{std}$), đối sánh ghép cặp trực tiếp với 3 giải thuật CSP của TV1 (`Backtracking`, `MRV + Forward Checking`, `AC-3`).
+   - Đánh giá 4 phương pháp học sâu (`TinyARM` $4.79\text{M}$ tham số và `TinyMDM` $4.76\text{M}$ tham số với 3 chiến lược `random`, `top_prob`, `margin` tại cấu hình tối ưu `steps=50`, `gumbel_scale=0.0`, `sampling_mode="multinomial"`) trên cả 2 tập `Standard` và `Hard` (mỗi tập 500 bảng, không xáo trộn).
+   - Chạy lặp lại qua **3 random seeds cố định `[42, 123, 999]`** để tính trung bình ($\text{mean}$) và độ lệch chuẩn ($\text{std}$), đối sánh ghép cặp trực tiếp với 3 giải thuật CSP của TV1 (`Backtracking`, `MRV + Forward Checking`, `AC-3`). Số liệu đồng bộ trực tiếp từ `results/final_metrics_9x9.json`:
 
    | Phương pháp | Standard — Board Acc (%) | Standard — Cell Acc (%) | Hard — Board Acc (%) | Hard — Cell Acc (%) |
    | :--- | :---: | :---: | :---: | :---: |
-   | `ARM` (Left-to-Right) | `[TBD_9x9]` | `[TBD_9x9]` | `[TBD_9x9]` | `[TBD_9x9]` |
-   | `MDM - Random` | `[TBD_9x9]` | `[TBD_9x9]` | `[TBD_9x9]` | `[TBD_9x9]` |
-   | `MDM - Top Probability` | `[TBD_9x9]` | `[TBD_9x9]` | `[TBD_9x9]` | `[TBD_9x9]` |
-   | `MDM - Top Prob. Margin` | `[TBD_9x9]` | `[TBD_9x9]` | `[TBD_9x9]` | `[TBD_9x9]` |
+   | `TinyARM` ($4.79\text{M}$, Left-to-Right) | `0.00 ± 0.00` | `60.38 ± 0.00` | `0.00 ± 0.00` | `58.91 ± 0.00` |
+   | `TinyMDM — Random` ($4.76\text{M}$) | `4.80 ± 1.57` | `71.23 ± 0.56` | `1.87 ± 0.68` | `66.73 ± 0.25` |
+   | `TinyMDM — Top Probability` ($4.76\text{M}$) | `96.20 ± 0.33` | `99.00 ± 0.06` | `47.80 ± 0.65` | `83.85 ± 0.29` |
+   | **`TinyMDM — Top Prob. Margin`** ($4.76\text{M}$) | **`96.27 ± 0.47`** | **`98.99 ± 0.17`** | **`45.67 ± 0.25`** | **`83.05 ± 0.11`** |
 
 2. **Khảo sát Siêu tham số (`run_ablation_9x9` — Task #12):**
-   - Thực hiện trên cùng checkpoint `mdm_9x9_best.pt` với chiến lược `margin` (tại `seed=42`) trên cả 2 tập `Standard` và `Hard`:
-     - **Khảo sát hệ số nhiễu Gumbel (`gumbel_scale`):** Thử nghiệm các mức $\gamma \in \{0.0, 0.1, 0.2, 0.5\}$ với `steps=50` cố định để đánh giá sự đánh đổi giữa khai thác tham lam ($\gamma = 0.0$) và khám phá có kiểm soát ($\gamma = 0.5$).
-     - **Khảo sát số bước giải mã (`steps`):** Thử nghiệm các mức $T \in \{10, 20, 50\}$ với `gumbel_scale=0.5` cố định để phân tích đánh đổi giữa tốc độ suy luận (*solve time*) và độ chính xác toàn bảng (*Board Accuracy*).
+   - Thực hiện trên cùng checkpoint `mdm_9x9_best.pt` ($4.76\text{M}$ tham số) với chiến lược `margin` (`sampling_mode="multinomial"`, tại `seed=42`) trên cả 2 tập `Standard` và `Hard`:
+     - **Khảo sát hệ số nhiễu Gumbel (`gumbel_scale`):** Thử nghiệm các mức $\gamma \in \{0.0, 0.1, 0.2, 0.5\}$ với `steps=50` cố định để đánh giá sự đánh đổi giữa khai thác tham lam ($\gamma = 0.0$) và khám phá nhiễu ($\gamma = 0.5$).
+     - **Khảo sát số bước giải mã (`steps`):** Thử nghiệm các mức $T \in \{10, 20, 50\}$ với `gumbel_scale=0.0` cố định để phân tích đánh đổi giữa tốc độ suy luận (*solve time*) và độ chính xác toàn bảng (*Board Accuracy*).
 
-   | Tham số khảo sát | Giá trị | Standard — Board Acc (%) | Hard — Board Acc (%) | Thời gian giải (s) |
+   | Tham số khảo sát | Giá trị | Standard — Board Acc (%) | Hard — Board Acc (%) | Thời gian TB (Std / Hard, s/bảng) |
    | :--- | :---: | :---: | :---: | :---: |
-   | `gumbel_scale` (`steps=50`) | `0.0` / `0.1` / `0.2` / `0.5` | `[TBD_9x9]` | `[TBD_9x9]` | `[TBD_9x9]` |
-   | `steps` (`gumbel_scale=0.5`) | `10` / `20` / `50` | `[TBD_9x9]` | `[TBD_9x9]` | `[TBD_9x9]` |
+   | `gumbel_scale` (`steps=50`) | **`0.0`** *(Tối ưu)* | **`95.80`** | **`47.00`** | `0.0439 / 0.0418` |
+   | `gumbel_scale` (`steps=50`) | `0.1` | `73.20` | `34.60` | `0.0498 / 0.0501` |
+   | `gumbel_scale` (`steps=50`) | `0.2` | `38.60` | `19.40` | `0.0500 / 0.0504` |
+   | `gumbel_scale` (`steps=50`) | `0.5` | `12.40` | `5.40` | `0.0499 / 0.0491` |
+   | `steps` (`gumbel_scale=0.0`) | `10` | `76.60` | `18.20` | `0.0115 / 0.0095` |
+   | `steps` (`gumbel_scale=0.0`) | `20` | `90.40` | `32.20` | `0.0211 / 0.0198` |
+   | `steps` (`gumbel_scale=0.0`) | **`50`** *(Tối ưu)* | **`95.80`** | **`47.00`** | `0.0439 / 0.0418` |
 
 ---
 

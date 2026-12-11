@@ -145,7 +145,7 @@ def adaptive_decode(
     steps : int
         Số bước giải mã tối đa (mặc định 50).
     gumbel_scale : float
-        Hệ số nhiễu Gumbel (mặc định 0.5 theo Phụ lục D.2 của paper).
+        Hệ số nhiễu Gumbel (mặc định 0.0 — cấu hình tối ưu trên 9x9; tham chiếu 0.5 theo Phụ lục D.2 của paper).
     device : str
         Thiết bị thực thi ('cpu' hoặc 'cuda').
     sampling_mode : str
@@ -394,7 +394,7 @@ def run_inference_on_dataset(
     quizzes_2d: np.ndarray,
     strategy: str = "margin",
     steps: int = 50,
-    gumbel_scale: float = 0.5,
+    gumbel_scale: float = 0.0,
     device: str = "cpu",
     sampling_mode: str = "multinomial",
 ) -> Tuple[np.ndarray, List[List[Dict]]]:
@@ -765,7 +765,7 @@ def _batched_adaptive_decode(
     quizzes_2d: np.ndarray,
     strategy: str = "margin",
     steps: int = 50,
-    gumbel_scale: float = 0.5,
+    gumbel_scale: float = 0.0,
     device: str = "cpu",
     sampling_mode: str = "multinomial",
     batch_size: int = 128,
@@ -1028,7 +1028,7 @@ def run_final_9x9_experiment(
                         quizzes_2d=test_inputs,
                         strategy=mdm_strategy,
                         steps=50,
-                        gumbel_scale=0.5,
+                        gumbel_scale=0.0,
                         device=device,
                         sampling_mode="multinomial",
                         batch_size=batch_size,
@@ -1089,7 +1089,7 @@ def run_ablation_9x9(
     Sử dụng cùng checkpoint `checkpoints/mdm_9x9_best.pt` với chiến lược `margin`
     (`sampling_mode="multinomial"`) trên cả 2 tập `standard` và `hard`:
       - Khảo sát `gumbel_scale` in [0.0, 0.1, 0.2, 0.5] (cố định `steps=50`)
-      - Khảo sát `steps` in [10, 20, 50] (cố định `gumbel_scale=0.5`)
+      - Khảo sát `steps` in [10, 20, 50] (cố định `gumbel_scale=0.0`)
 
     Xuất kết quả chuẩn (kèm danh sách `"runs"` ở cấp ngoài cùng) vào
     `<shared_dir>/results/ablation_9x9.pkl`.
@@ -1186,8 +1186,8 @@ def run_ablation_9x9(
                 f"| Board Acc={board_acc:6.2f}% | Cell Acc={cell_acc:6.2f}%"
             )
 
-        # 2. Khảo sát steps (cố định gumbel_scale=0.5)
-        print("\n>>> 2. Khảo sát steps (gumbel_scale=0.5, strategy='margin') <<<")
+        # 2. Khảo sát steps (cố định gumbel_scale=0.0)
+        print("\n>>> 2. Khảo sát steps (gumbel_scale=0.0, strategy='margin') <<<")
         for st in step_counts:
             torch.manual_seed(seed)
             np.random.seed(seed)
@@ -1200,7 +1200,7 @@ def run_ablation_9x9(
                 quizzes_2d=test_inputs,
                 strategy="margin",
                 steps=st,
-                gumbel_scale=0.5,
+                gumbel_scale=0.0,
                 device=device,
                 sampling_mode="multinomial",
                 batch_size=batch_size,
@@ -1222,7 +1222,7 @@ def run_ablation_9x9(
                 "method": method_label,
                 "split": split_name,
                 "axis": "steps",
-                "gumbel_scale": 0.5,
+                "gumbel_scale": 0.0,
                 "steps": int(st),
                 "sampling_mode": "multinomial",
                 "preds": preds_arr,

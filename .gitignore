@@ -13,12 +13,16 @@ checkpoints/
 *.ckpt
 *.csv
 results/
-baseline_*.npzresults/
+baseline_*.npz
 
 *.pkl
 
+# Tài liệu nội bộ & ghi chú làm việc (không đưa lên repo chính thức)
+CONTEXT_AI.md
+THONG_BAO_CHOT_KIEM_DINH_14H00.md
+master_agent_context_final_project.md
+docs/test.md
 context_tv5_integration_visualizer_demo_9x9.md
 context_tv4_metrics_evaluation_figures_9x9.md
 context_tv3_adaptive_inference_ablation_9x9.md
 context_tv2_models_training_9x9.md
-context_tv3_adaptive_inference_ablation_9x9.md

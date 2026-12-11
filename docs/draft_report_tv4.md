@@ -16,15 +16,15 @@
 
 | STT | Nhóm mô hình | Phương pháp | Mã định danh | Quy mô / Bản chất thuật toán | Thứ tự mở ô / Cơ chế suy luận |
 | :---: | :--- | :--- | :--- | :--- | :--- |
-| 1 | **Autoregressive (ARM)** | `TinyARM` | `arm` | Transformer nhân quả ($\approx 4\text{--}6\text{M}$ tham số, *Causal Mask*) | Cố định từ trái sang phải (*Left-to-Right*), sinh tuần tự từng ô trống từ vị trí $0 \to 80$. |
-| 2 | **Masked Diffusion (MDM)** | `TinyMDM — Random` | `mdm_random` | Bidirectional Transformer ($\approx 6\text{M}$ tham số, Pre-LN) | Chọn ngẫu nhiên đều $K$ ô đang bị che (`[MASK]`) ở mỗi bước khử nhiễu (*Vanilla MDM*). |
-| 3 | **Masked Diffusion (MDM)** | `TinyMDM — Top Probability` | `mdm_top_prob` | Cùng checkpoint `mdm_9x9_best.pt` ($\approx 6\text{M}$ tham số) | Ưu tiên mở các ô có xác suất đỉnh $\max_j p_\theta(x^i = j \mid x_t)$ cao nhất (cộng nhiễu Gumbel). |
-| 4 | **Masked Diffusion (MDM)** | `TinyMDM — Top Probability Margin` | `mdm_margin` | Cùng checkpoint `mdm_9x9_best.pt` ($\approx 6\text{M}$ tham số) | Ưu tiên mở các ô có khoảng cách xác suất $\lvert p_\theta(x^i = j_1 \mid x_t) - p_\theta(x^i = j_2 \mid x_t) \rvert$ lớn nhất (+ Gumbel) (*Adaptive Inference*). |
+| 1 | **Autoregressive (ARM)** | `TinyARM` | `arm` | Transformer nhân quả ($4.79\text{M}$ tham số, *Causal Mask*) | Cố định từ trái sang phải (*Left-to-Right*), sinh tuần tự từng ô trống từ vị trí $0 \to 80$. |
+| 2 | **Masked Diffusion (MDM)** | `TinyMDM — Random` | `mdm_random` | Bidirectional Transformer ($4.76\text{M}$ tham số, Pre-LN) | Chọn ngẫu nhiên đều $K$ ô đang bị che (`[MASK]`) ở mỗi bước khử nhiễu (*Vanilla MDM*). |
+| 3 | **Masked Diffusion (MDM)** | `TinyMDM — Top Probability` | `mdm_top_prob` | Cùng checkpoint `mdm_9x9_best.pt` ($4.76\text{M}$ tham số) | Ưu tiên mở các ô có xác suất đỉnh $\max_j p_\theta(x^i = j \mid x_t)$ cao nhất (cộng nhiễu Gumbel). |
+| 4 | **Masked Diffusion (MDM)** | `TinyMDM — Top Probability Margin` | `mdm_margin` | Cùng checkpoint `mdm_9x9_best.pt` ($4.76\text{M}$ tham số) | Ưu tiên mở các ô có khoảng cách xác suất $\lvert p_\theta(x^i = j_1 \mid x_t) - p_\theta(x^i = j_2 \mid x_t) \rvert$ lớn nhất (+ Gumbel) (*Adaptive Inference*). |
 | 5 | **CSP cổ điển** | `Backtracking` | `backtracking` | Tìm kiếm theo chiều sâu có quay lui (thuần biểu tượng) | Duyệt ô trống theo thứ tự cố định, thử lần lượt miền giá trị hợp lệ và quay lui khi xung đột. |
 | 6 | **CSP cổ điển** | `MRV + Forward Checking` | `mrv` | Tìm kiếm quay lui kết hợp heuristic MRV & lan truyền sớm | Chọn ô có miền giá trị hợp lệ nhỏ nhất (*Minimum Remaining Values*) — cơ chế biểu tượng tương đồng trực tiếp với `Top Probability Margin`. |
 | 7 | **CSP cổ điển** | `AC-3` | `ac3` | Lan truyền ràng buộc nhất quán cung thuần túy (*Arc Consistency*, không tìm kiếm) | Thu hẹp miền giá trị theo ràng buộc nhị phân hàng/cột/khối; dừng lại khi không thể khử thêm ứng viên (đánh giá giới hạn của suy luận cục bộ thuần túy). |
 
-> **Thiết kế công bằng (*Controlled Comparison*):** Cả ba biến thể MDM (`Random`, `Top Probability`, `Top Probability Margin`) sử dụng **cùng một bộ trọng số** `mdm_9x9_best.pt` (cùng số tham số, cùng lịch trình huấn luyện và cùng chế độ lấy mẫu mặc định `sampling_mode="multinomial"`, `steps=50`, `gumbel_scale=0.0` — được lựa chọn là cấu hình tối ưu từ kết quả khảo sát Ablation ở Mục 4.3), đảm bảo mọi khác biệt về hiệu năng bắt nguồn thuần túy từ **chiến lược sắp xếp thứ tự mở ô (*token ordering*)**. Trong khi đó, `TinyARM` có quy mô tham số tương đương ($\approx 4\text{--}6\text{M}$) và được huấn luyện trên cùng tập dữ liệu $9 \times 9$.
+> **Thiết kế công bằng (*Controlled Comparison*):** Cả ba biến thể MDM (`Random`, `Top Probability`, `Top Probability Margin`) sử dụng **cùng một bộ trọng số** `mdm_9x9_best.pt` ($4.76\text{M}$ tham số, cùng lịch trình huấn luyện và cùng chế độ lấy mẫu mặc định `sampling_mode="multinomial"`, `steps=50`, `gumbel_scale=0.0` — được lựa chọn là cấu hình tối ưu từ kết quả khảo sát Ablation ở Mục 4.3), đảm bảo mọi khác biệt về hiệu năng bắt nguồn thuần túy từ **chiến lược sắp xếp thứ tự mở ô (*token ordering*)**. Trong khi đó, `TinyARM` có quy mô tham số tương đương ($4.79\text{M}$ tham số) và được huấn luyện trên cùng tập dữ liệu $9 \times 9$.
 
 ---
 
@@ -55,7 +55,7 @@ Toàn bộ dữ liệu kiểm thử được trích xuất độc lập và khô
 
 #### d) Đối chiếu mốc tham chiếu từ bài báo ICML 2025 (Kim et al., 2025)
 
-Để làm điểm neo định lượng cho xu hướng thực nghiệm của nhóm (khi thu gọn quy mô mô hình từ 42M tham số của bài báo gốc xuống $\approx 4\text{--}6\text{M}$ tham số phù hợp tài nguyên học phần), bảng dưới tổng hợp kết quả tham chiếu từ Kim et al. (ICML 2025):
+Để làm điểm neo định lượng cho xu hướng thực nghiệm của nhóm (khi thu gọn quy mô mô hình từ 42M tham số của bài báo gốc xuống $4.76\text{M}$ / $4.79\text{M}$ tham số phù hợp tài nguyên học phần), bảng dưới tổng hợp kết quả tham chiếu từ Kim et al. (ICML 2025):
 
 | Tập kiểm thử (Tham chiếu ICML 2025) | `MDM Random` | `MDM Top Probability` | `MDM Top Prob. Margin` | `ARM` (42M tham số) | Nhận xét định hướng |
 | :--- | :---: | :---: | :---: | :---: | :--- |
