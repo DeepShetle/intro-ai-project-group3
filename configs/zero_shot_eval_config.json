@@ -1,0 +1,249 @@
+{
+  "protocol_version": "v1.0-zero-shot-cross-dataset",
+  "retrain_allowed": false,
+  "project_info": {
+    "course": "Intro to AI — Final Project (Group 3)",
+    "title": "Adaptive Inference in Masked Diffusion Models for 9x9 Sudoku",
+    "milestone": "9.5-point Upgrade — Zero-Shot Cross-Dataset Generalization"
+  },
+  "checkpoints": {
+    "mdm": {
+      "filename": "mdm_9x9_best.pt",
+      "path": "checkpoints/mdm_9x9_best.pt",
+      "model_class": "TinyMDM",
+      "loader_fn": "src.models.load_pretrained_mdm",
+      "params_millions": 4.76,
+      "best_val_loss": 0.6547,
+      "best_epoch": 76,
+      "architecture": {
+        "vocab_size": 10,
+        "seq_len": 81,
+        "d_model": 256,
+        "nhead": 8,
+        "num_layers": 6,
+        "dim_feedforward": 1024,
+        "dropout": 0.05
+      }
+    },
+    "arm": {
+      "filename": "arm_9x9_best.pt",
+      "path": "checkpoints/arm_9x9_best.pt",
+      "model_class": "TinyARM",
+      "loader_fn": "src.models.load_pretrained_arm",
+      "params_millions": 4.79,
+      "best_val_loss": 0.1123,
+      "best_epoch": 26,
+      "architecture": {
+        "vocab_size": 10,
+        "seq_len": 81,
+        "prefix_seq_len": 162,
+        "d_model": 256,
+        "nhead": 8,
+        "num_layers": 6,
+        "dim_feedforward": 1024,
+        "dropout": 0.05
+      }
+    }
+  },
+  "data_contract_v2": {
+    "board_size": 9,
+    "box_r": 3,
+    "box_c": 3,
+    "seq_len": 81,
+    "vocab_size": 10,
+    "dtype": "int64",
+    "mask_token_id": 0,
+    "digit_range": [1, 9],
+    "npz_required_keys": [
+      "quizzes",
+      "solutions"
+    ],
+    "step_history_required_keys": [
+      "step",
+      "unmasked_indices",
+      "values",
+      "margins",
+      "board_state"
+    ],
+    "validator_fn": "src.interfaces.validate_step_history",
+    "require_zero_leakage_vs_radcliffe_train": true,
+    "radcliffe_train_reference_npz": "data/sudoku_9x9_final.npz",
+    "radcliffe_train_npz_keys": [
+      "train_quizzes",
+      "train_solutions",
+      "val_quizzes",
+      "val_solutions"
+    ],
+    "require_unique_solution_100pct": true
+  },
+  "inference_params": {
+    "gumbel_scale": 0.0,
+    "steps": 50,
+    "schedule": "linear",
+    "sampling_mode": "multinomial",
+    "arm_sampling_mode": "argmax",
+    "seeds": [
+      42,
+      123,
+      999
+    ],
+    "csp_solver_defaults": {
+      "n_size": 9,
+      "max_steps": 20000,
+      "timeout": 2.0
+    }
+  },
+  "methods_matrix": {
+    "mdm_strategies": [
+      "random",
+      "top_prob",
+      "margin"
+    ],
+    "arm_methods": [
+      "tiny_arm_l2r"
+    ],
+    "csp_methods": [
+      "backtracking",
+      "mrv",
+      "ac3"
+    ],
+    "optional_contrast_strategies": [
+      "mdm_entropy",
+      "mdm_margin_gumbel_0.5"
+    ],
+    "canonical_metric_keys_mapping": {
+      "random": "mdm_random",
+      "top_prob": "mdm_top_prob",
+      "margin": "mdm_margin",
+      "tiny_arm_l2r": "arm",
+      "backtracking": "backtracking",
+      "mrv": "mrv",
+      "ac3": "ac3",
+      "mdm_entropy": "mdm_entropy",
+      "mdm_margin_gumbel_0.5": "mdm_margin_gumbel_0.5"
+    }
+  },
+  "target_datasets": {
+    "existing_readonly": {
+      "radcliffe_standard": {
+        "filename": "test_9x9_standard.npz",
+        "primary_path": "data/test_9x9_standard.npz",
+        "fallback_path": "results/test_9x9_standard.npz",
+        "num_samples": 500,
+        "read_only": true,
+        "reference_mdm_margin_board_acc_pct": {
+          "mean": 96.27,
+          "std": 0.47
+        }
+      },
+      "radcliffe_hard": {
+        "filename": "test_9x9_hard.npz",
+        "primary_path": "data/test_9x9_hard.npz",
+        "fallback_path": "results/test_9x9_hard.npz",
+        "num_samples": 500,
+        "read_only": true,
+        "reference_mdm_margin_board_acc_pct": {
+          "mean": 45.67,
+          "std": 0.25
+        }
+      }
+    },
+    "new_cross_datasets": {
+      "kaggle_1m": {
+        "task_id": "T02",
+        "filename": "test_kaggle_500.npz",
+        "path": "data/test_kaggle_500.npz",
+        "num_samples": 500,
+        "read_only": false
+      },
+      "satnet": {
+        "task_id": "T03",
+        "filename": "test_satnet_500.npz",
+        "path": "data/test_satnet_500.npz",
+        "num_samples": 500,
+        "read_only": false
+      },
+      "extreme_17_clue": {
+        "task_id": "T04",
+        "filename": "test_extreme.npz",
+        "path": "data/test_extreme.npz",
+        "num_samples_range": [
+          95,
+          200
+        ],
+        "read_only": false
+      }
+    }
+  },
+  "output_files_contract": {
+    "output_dir": "results",
+    "mdm_arm_results_pkl": "results/cross_dataset_mdm_results.pkl",
+    "csp_results_npz": "results/cross_dataset_csp_results.npz",
+    "metrics_json": "results/cross_dataset_metrics.json",
+    "figure_png": "results/fig5_cross_dataset.png",
+    "figure_pdf": "results/fig5_cross_dataset.pdf",
+    "filenames": [
+      "cross_dataset_mdm_results.pkl",
+      "cross_dataset_csp_results.npz",
+      "cross_dataset_metrics.json",
+      "fig5_cross_dataset.png",
+      "fig5_cross_dataset.pdf"
+    ]
+  },
+  "metrics_contract": {
+    "evaluator_fn": "src.metrics.evaluate_predictions",
+    "aggregator_fn": "src.metrics.aggregate_multi_seed_results",
+    "summary_format": "mean ± std",
+    "num_seeds": 3,
+    "seeds": [
+      42,
+      123,
+      999
+    ],
+    "margin_thresholds": {
+      "threshold_high": 0.5,
+      "threshold_low": 0.2
+    },
+    "required_standard_metrics": [
+      "board_accuracy_pct",
+      "valid_solution_rate_pct",
+      "cell_accuracy_pct",
+      "blank_cell_accuracy_pct",
+      "avg_constraint_violations",
+      "high_margin_cell_acc_pct",
+      "low_margin_cell_acc_pct"
+    ],
+    "required_runtime_metrics": [
+      "solve_time_sec",
+      "solve_time_per_board"
+    ]
+  },
+  "protected_files_readonly": [
+    "src/data_csp.py",
+    "src/models.py",
+    "src/inference.py",
+    "src/metrics.py",
+    "src/interfaces.py",
+    "src/visualizer.py",
+    "notebooks/main_demo.ipynb",
+    "checkpoints/mdm_9x9_best.pt",
+    "checkpoints/arm_9x9_best.pt",
+    "data/sudoku_9x9_final.npz",
+    "data/test_9x9_standard.npz",
+    "data/test_9x9_hard.npz",
+    "results/test_9x9_standard.npz",
+    "results/test_9x9_hard.npz",
+    "results/final_inference_9x9.pkl",
+    "results/ablation_9x9.pkl",
+    "results/baseline_csp_9x9_results.npz",
+    "results/final_metrics_9x9.json",
+    "results/fig1_accuracy_comparison.png",
+    "results/fig1_accuracy_comparison.pdf",
+    "results/fig2_easy_to_hard.png",
+    "results/fig2_easy_to_hard.pdf",
+    "results/fig3_margin_vs_accuracy.png",
+    "results/fig3_margin_vs_accuracy.pdf",
+    "results/fig4_ablation_study.png",
+    "results/fig4_ablation_study.pdf"
+  ]
+}
