@@ -2227,15 +2227,239 @@ def run_stage_metrics(args: argparse.Namespace, cfg: Dict[str, Any]) -> Dict[str
 
 
 # ===========================================================================
-# 6. Giai đoạn khung / Placeholder sạch cho Task T09
+# ===========================================================================
+# 6. Giai đoạn `plot` (Task T09) — Vẽ Biểu đồ `fig5_cross_dataset` Chuẩn 300 DPI
 # ===========================================================================
 
+FIG5_METHODS_7: List[Tuple[str, str, str, bool]] = [
+    # (method_key_in_t08_json, display_label, hex_color_from_fig1_fig4, is_csp)
+    ("tiny_arm", "TinyARM (L2R)", "#9b59b6", False),
+    ("mdm_random", "TinyMDM — Random", "#e74c3c", False),
+    ("mdm_top_prob", "TinyMDM — Top Prob", "#f39c12", False),
+    ("mdm_margin", "TinyMDM — Margin", "#27ae60", False),
+    ("csp_backtracking", "CSP — Backtracking", "#7f8c8d", True),
+    ("csp_mrv", "CSP — MRV + FC", "#2980b9", True),
+    ("csp_ac3", "CSP — AC-3", "#16a085", True),
+]
 
-def run_stage_plot(args: argparse.Namespace, cfg: Dict[str, Any]) -> None:
-    """[Placeholder cho Task T09] Vẽ biểu đồ đối sánh 300 DPI `results/fig5_cross_dataset.png/.pdf`."""
-    print(
-        "[PLACEHOLDER — TASK T09] Stage `plot` sẽ được cài đặt tại Task T09 để vẽ `fig5_cross_dataset.png/.pdf`."
+FIG5_XLABEL_TEMPLATES: Dict[str, Tuple[str, str]] = {
+    "kaggle": ("Kaggle 1M", "Zero-Shot"),
+    "satnet": ("SATNet 9×9", "Zero-Shot"),
+    "radcliffe_standard": ("Radcliffe Standard", "In-dist"),
+    "radcliffe_hard": ("Radcliffe Hard", "Easy-to-Hard"),
+    "extreme": ("Extreme", "Stress Test"),
+}
+
+
+def run_stage_plot(args: argparse.Namespace, cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Thực thi hoàn chỉnh Task T09 (`--stage plot`):
+    Đọc động số liệu từ `results/cross_dataset_metrics.json` và xuất biểu đồ
+    `results/fig5_cross_dataset.png` (300 DPI) + `results/fig5_cross_dataset.pdf`.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    metrics_path = args.metrics_in
+    if not os.path.isfile(metrics_path):
+        raise FileNotFoundError(
+            f"LỖI: Không tìm thấy tệp JSON tổng hợp của T08 tại `{metrics_path}`! "
+            "Hãy chạy `python scripts/eval_cross_datasets.py --stage metrics` trước."
+        )
+
+    with open(metrics_path, "r", encoding="utf-8") as f:
+        metrics_data = json.load(f)
+
+    ds_order: List[str] = list(metrics_data.get("dataset_order", DATASET_ORDER_5))
+    datasets = metrics_data["datasets"]
+    meta = metrics_data.get("metadata", {})
+    seeds = meta.get("seeds", [42, 123, 999])
+    dpi = int(args.dpi)
+
+    print("\n" + "=" * 96)
+    print(f"TASK T09 — STAGE: PLOT (XUẤT BIỂU ĐỒ `fig5_cross_dataset` CHUẨN {dpi} DPI)")
+    print("=" * 96)
+    print(f"[1/3] Đã nạp số liệu động từ: {metrics_path}", flush=True)
+
+    # Cấu hình Matplotlib hỗ trợ Unicode chuẩn học thuật
+    plt.rcParams.update({
+        "font.family": "DejaVu Sans",
+        "axes.unicode_minus": False,
+        "hatch.linewidth": 0.6,
+    })
+
+    n_groups = len(ds_order)
+    n_methods = len(FIG5_METHODS_7)
+    group_spacing = 1.18
+    bar_width = 0.118
+    group_centers = np.arange(n_groups, dtype=np.float64) * group_spacing
+
+    fig, ax = plt.subplots(figsize=(15.4, 6.9), facecolor="white")
+    ax.set_facecolor("white")
+
+    plotted_values: Dict[str, Dict[str, Tuple[float, float]]] = {}
+
+    for m_idx, (m_key, m_label, color_hex, is_csp) in enumerate(FIG5_METHODS_7):
+        offset = (m_idx - (n_methods - 1) / 2.0) * bar_width
+        x_pos = group_centers + offset
+
+        means: List[float] = []
+        stds: List[float] = []
+        for ds_key in ds_order:
+            m_entry = datasets[ds_key]["methods"][m_key]
+            b_obj = m_entry["board_accuracy_pct"]
+            mean_val = float(b_obj["mean"])
+            std_val = float(b_obj.get("std") or 0.0)
+            means.append(mean_val)
+            stds.append(0.0 if is_csp else std_val)
+            plotted_values.setdefault(ds_key, {})[m_key] = (mean_val, std_val)
+
+        is_ours = m_key == "mdm_margin"
+        edge_col = "#0e4d29" if is_ours else ("#2c3e50" if is_csp else "#2c3e50")
+        lw = 1.55 if is_ours else (0.75 if is_csp else 0.7)
+        hatch_pat = "//" if is_csp else None
+        alpha_val = 0.98 if is_ours else (0.86 if is_csp else 0.92)
+        z_ord = 4 if is_ours else 3
+
+        bars = ax.bar(
+            x_pos,
+            means,
+            width=bar_width * 0.92,
+            color=color_hex,
+            edgecolor=edge_col,
+            linewidth=lw,
+            hatch=hatch_pat,
+            alpha=alpha_val,
+            label=m_label,
+            zorder=z_ord,
+        )
+
+        # Chỉ vẽ thanh sai số ± std cho các mô hình học sâu (không vẽ error bar rỗng cho CSP)
+        if not is_csp:
+            ax.errorbar(
+                x_pos,
+                means,
+                yerr=stds,
+                fmt="none",
+                ecolor="#1f2937",
+                elinewidth=1.05,
+                capsize=2.5,
+                capthick=1.0,
+                zorder=5,
+            )
+
+        # Nhãn giá trị xoay dọc 90° trên đầu từng cột — đảm bảo Zero Overlap 100%
+        for bar, mean_v, std_v in zip(bars, means, stds):
+            y_text = mean_v + (std_v if not is_csp else 0.0) + 1.6
+            ax.text(
+                bar.get_x() + bar.get_width() / 2.0,
+                y_text,
+                f"{mean_v:.1f}",
+                rotation=90,
+                ha="center",
+                va="bottom",
+                fontsize=8.2,
+                fontweight="bold" if is_ours else "normal",
+                color="#0e4d29" if is_ours else "#1f2937",
+                zorder=6,
+            )
+
+    # Kẻ vách phân tách mờ giữa 5 nhóm bộ dữ liệu
+    for g_idx in range(n_groups - 1):
+        mid_x = (group_centers[g_idx] + group_centers[g_idx + 1]) / 2.0
+        ax.axvline(mid_x, color="#cbd5e1", linestyle="--", linewidth=1.0, alpha=0.85, zorder=1)
+
+    # Nhãn trục hoành động đọc trực tiếp `num_samples` từ JSON
+    x_labels = []
+    m_summary_parts = []
+    for ds_key in ds_order:
+        m_cnt = int(datasets[ds_key]["num_samples"])
+        title_ds, tag_ds = FIG5_XLABEL_TEMPLATES.get(ds_key, (datasets[ds_key]["display_name"], ""))
+        x_labels.append(f"{title_ds}\n(M={m_cnt}, {tag_ds})")
+        m_summary_parts.append(f"{title_ds} M={m_cnt}")
+
+    ax.set_xticks(group_centers)
+    ax.set_xticklabels(x_labels, fontsize=10.2, fontweight="bold", color="#111827")
+    ax.tick_params(axis="x", pad=6)
+
+    # Trục tung cố định [0, 20, 40, 60, 80, 100] và ylim(0, 117)
+    ax.set_yticks([0, 20, 40, 60, 80, 100])
+    ax.set_yticklabels(["0%", "20%", "40%", "60%", "80%", "100%"], fontsize=10.0, color="#1f2937")
+    ax.set_ylim(0, 117.5)
+    ax.set_xlim(group_centers[0] - 0.56, group_centers[-1] + 0.56)
+    ax.set_ylabel("Exact Board Accuracy (%)", fontsize=11.5, fontweight="bold", color="#111827", labelpad=8)
+
+    # Lưới ngang mờ & tắt khung trên/phải
+    ax.grid(axis="y", linestyle="--", alpha=0.25, color="#64748b", zorder=0)
+    ax.set_axisbelow(True)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.spines["left"].set_color("#475569")
+    ax.spines["bottom"].set_color("#475569")
+
+    # Legend ngang gọn gàng phía trên khung đồ thị (2 hàng cân đối, không che cột)
+    ax.legend(
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.015),
+        ncol=4,
+        frameon=True,
+        facecolor="#f8fafc",
+        edgecolor="#cbd5e1",
+        fontsize=9.3,
+        columnspacing=1.4,
+        handlelength=1.8,
+        handletextpad=0.6,
     )
+
+    # Tiêu đề chính sắc nét phía trên Legend
+    fig.suptitle(
+        "Figure 5: Zero-Shot Cross-Dataset Generalization Across 5 Sudoku 9×9 Benchmarks (Easy → Extreme)",
+        fontsize=13.5,
+        fontweight="bold",
+        color="#0f172a",
+        y=0.995,
+    )
+
+    # Dòng ghi chú kỹ thuật dưới chân biểu đồ
+    footer_note = (
+        f"Zero-Shot Protocol (no retraining): TinyMDM (mdm_9x9_best.pt, 4.76M params; gumbel_scale=0.0, steps=50, multinomial) "
+        f"& TinyARM (arm_9x9_best.pt, 4.79M; argmax) — mean ± std over 3 seeds {seeds}; hatched bars denote deterministic CSP solvers.\n"
+        f"Benchmarks ({', '.join(m_summary_parts)}) | Verified: 0% data leakage vs. Radcliffe Train (100k) & 100% unique solutions."
+    )
+    fig.text(
+        0.5,
+        -0.015,
+        footer_note,
+        ha="center",
+        va="top",
+        fontsize=8.3,
+        color="#475569",
+        linespacing=1.45,
+    )
+
+    plt.tight_layout(rect=[0.0, 0.03, 1.0, 0.90])
+
+    out_prefix = args.fig_out_prefix
+    os.makedirs(os.path.dirname(os.path.abspath(out_prefix)), exist_ok=True)
+    png_path = f"{out_prefix}.png"
+    pdf_path = f"{out_prefix}.pdf"
+
+    print(f"[2/3] Đang xuất biểu đồ 300 DPI tới `{png_path}` & `{pdf_path}`...", flush=True)
+    fig.savefig(png_path, dpi=dpi, bbox_inches="tight", pad_inches=0.15, facecolor="white")
+    fig.savefig(pdf_path, dpi=dpi, bbox_inches="tight", pad_inches=0.15, facecolor="white")
+    plt.close(fig)
+
+    png_size = os.path.getsize(png_path)
+    pdf_size = os.path.getsize(pdf_path)
+    print(f"[3/3] [OK] Đã xuất: {png_path} ({png_size:,} bytes)", flush=True)
+    print(f"      [OK] Đã xuất: {pdf_path} ({pdf_size:,} bytes)", flush=True)
+    print("=" * 96)
+
+    return {
+        "png_path": png_path,
+        "pdf_path": pdf_path,
+        "plotted_values": plotted_values,
+    }
 
 
 # ===========================================================================
@@ -2315,6 +2539,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Đường dẫn xuất báo cáo 4 bảng Markdown của T08 (mặc định: docs/T08_CROSS_DATASET_SUMMARY.md).",
     )
     parser.add_argument(
+        "--metrics-in",
+        type=str,
+        default="results/cross_dataset_metrics.json",
+        help="Đường dẫn tệp JSON đầu vào cho `--stage plot` (mặc định: results/cross_dataset_metrics.json).",
+    )
+    parser.add_argument(
+        "--fig-out-prefix",
+        type=str,
+        default="results/fig5_cross_dataset",
+        help="Tiền tố đường dẫn xuất biểu đồ PNG & PDF (mặc định: results/fig5_cross_dataset).",
+    )
+    parser.add_argument(
+        "--dpi",
+        type=int,
+        default=300,
+        help="Độ phân giải DPI xuất ảnh biểu đồ (mặc định: 300).",
+    )
+    parser.add_argument(
         "--device",
         type=str,
         default="auto",
@@ -2371,6 +2613,8 @@ def main() -> None:
     if args.stage in ("metrics", "all"):
         run_stage_metrics(args, cfg)
     if args.stage in ("plot", "all"):
+        if args.stage == "all" and args.metrics_out != "results/cross_dataset_metrics.json" and args.metrics_in == "results/cross_dataset_metrics.json":
+            args.metrics_in = args.metrics_out
         run_stage_plot(args, cfg)
 
 
