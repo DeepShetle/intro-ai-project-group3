@@ -1,0 +1,522 @@
+{
+  "metadata": {
+    "task_id": "T10",
+    "title": "SOTA Comparison 2025–2026 & Project Group 3 (9x9 Sudoku)",
+    "protocol_version": "v1.0-zero-shot-cross-dataset",
+    "updated_at_utc": "2026-12-23T15:37:11Z",
+    "sources": {
+      "cross_dataset_metrics_json": "results/cross_dataset_metrics.json",
+      "final_metrics_9x9_json": "results/final_metrics_9x9.json",
+      "difficulty_stats_json": "results/cross_dataset_difficulty_stats.json"
+    },
+    "external_papers_pdf_verified": true,
+    "external_papers_verification_status": "ALL_5_VERIFIED",
+    "all_new_datasets_unique_100pct": true,
+    "all_new_datasets_zero_leakage": true
+  },
+  "works": [
+    {
+      "id": "kim_2025",
+      "short_name": "Kim et al. (ICML 2025)",
+      "role": "Bài báo nền tảng",
+      "authors": "Kim, J., Shah, K., Kontonis, V., Kakade, S., & Chen, S.",
+      "title": "Train for the Worst, Plan for the Best: Understanding Token Ordering in Masked Diffusions",
+      "venue_or_arxiv": "ICML 2025 (PMLR 267) / arXiv:2502.06768",
+      "pdf_url": "https://arxiv.org/pdf/2502.06768",
+      "model_and_scale": "ARM 42M (w/o & with ordering); MDM 6M",
+      "ordering_mechanism": "Random, Top Prob, Margin + Gumbel 0.5",
+      "needs_extra_policy_training": false,
+      "policy_training_label": "Không (Training-free)",
+      "eval_context": "Chuyên biệt Sudoku 9×9 (Standard & Hard)",
+      "sudoku_results_raw": {
+        "arm_42m_wo_ordering_pct": 9.73,
+        "arm_42m_with_ordering_std_pct": 87.18,
+        "arm_42m_with_ordering_hard_pct": 32.57,
+        "mdm_6m_random_pct": 6.88,
+        "mdm_6m_top_prob_pct": 18.51,
+        "mdm_6m_margin_std_pct": 89.49,
+        "mdm_6m_margin_hard_pct": 49.88
+      },
+      "sudoku_results_summary": "ARM 42M: 9.73% (w/o order), 87.18% Std / 32.57% Hard (w/ order); MDM 6M: 6.88% Random, 18.51% Top Prob, 89.49% Std / 49.88% Hard (Margin)",
+      "slide_results_short": "MDM 6M Margin: 89.49% Std / 49.88% Hard; ARM 42M: 9.73% (L2R)",
+      "group3_highlight": "Nhóm 3 (4.76M, nhỏ hơn 1.26×) vượt +6.78% trên Std (96.27% vs 89.49%) và vượt +13.10% so với ARM 42M w/ order trên Hard; thấp hơn 4.21% so với MDM 6M trên Hard (45.67% vs 49.88%) nhưng mở rộng kiểm chứng Zero-Shot sang 3 bộ độc lập mới (đến Extreme 21.37%).",
+      "verification_status": "VERIFIED",
+      "pdf_check_notes": "Đã xác minh đầy đủ metadata, venue ICML 2025 (PMLR 267), arXiv:2502.06768 và toàn bộ số liệu Sudoku."
+    },
+    {
+      "id": "bertolani_2026",
+      "short_name": "Bertolani et al. (CLiC-it 2026)",
+      "role": "Experimental Analysis of DLMs",
+      "authors": "Bertolani, T., Bucciarelli, D., Zini, L., Cornia, M., & Baraldi, L.",
+      "title": "Diffusion Language Models: An Experimental Analysis",
+      "venue_or_arxiv": "CLiC-it 2026 / arXiv:2606.19475",
+      "pdf_url": "https://arxiv.org/pdf/2606.19475",
+      "model_and_scale": "Qwen3-8B (ARM đa dụng) vs. Dream-7B (DLM đa dụng)",
+      "ordering_mechanism": "Autoregressive L2R vs. Diffusion LLM giải mã song song",
+      "needs_extra_policy_training": false,
+      "policy_training_label": "Không",
+      "eval_context": "LLM đa dụng (Zero/Few-shot Sudoku)",
+      "sudoku_results_raw": {
+        "qwen3_8b_arm_pct": 8.0,
+        "dream_7b_dlm_pct": 75.0
+      },
+      "sudoku_results_summary": "Qwen3-8B (ARM): 8.0%; Dream-7B (DLM): 75.00%",
+      "slide_results_short": "Qwen3-8B (ARM): 8.0%; Dream-7B (DLM): 75.00%",
+      "group3_highlight": "Khẳng định cùng xu hướng DLM áp đảo ARM (Dream-7B 75.00% vs Qwen3-8B 8.0%); TinyMDM chuyên biệt 4.76M của Nhóm 3 (nhỏ hơn ~1,471×) đạt 96.27% Std (+21.27% so với Dream-7B) và 100.00% Zero-Shot trên Kaggle/SATNet.",
+      "verification_status": "VERIFIED",
+      "pdf_check_notes": "Đã xác minh đầy đủ metadata, venue CLiC-it 2026 / arXiv:2606.19475 và số liệu Qwen3-8B (8.0%) vs Dream-7B (75.00%)."
+    },
+    {
+      "id": "zhou_2026",
+      "short_name": "Zhou et al. (arXiv 10/2026)",
+      "role": "CORD",
+      "authors": "Zhou, C., Jia, Z., Pedram, M., & Datta, G.",
+      "title": "CORD: Confidence-Anchored Order Residual Decoding for Masked Diffusion Language Models",
+      "venue_or_arxiv": "arXiv:2610.39372 (10/2026)",
+      "pdf_url": "https://arxiv.org/pdf/2610.39372",
+      "model_and_scale": "LLaDA-8B-Instruct, LLaDA-1.5-8B, Dream-7B (+0.53M trainable, 5.39% latency overhead)",
+      "ordering_mechanism": "Semi-AR, Confidence, Margin, CORD (+0.53M policy, 5.39% latency overhead)",
+      "needs_extra_policy_training": true,
+      "policy_training_label": "Có (+0.53M trainable, 5.39% overhead)",
+      "eval_context": "LLM đa dụng (7B–8B) đánh giá trên Sudoku",
+      "sudoku_results_raw": {
+        "semi_ar_min_pct": 0.0,
+        "semi_ar_max_pct": 0.4,
+        "confidence_min_pct": 17.1,
+        "confidence_max_pct": 20.7,
+        "margin_min_pct": 25.8,
+        "margin_max_pct": 31.2,
+        "cord_min_pct": 36.1,
+        "cord_max_pct": 37.1,
+        "trainable_policy_params_m": 0.53,
+        "latency_overhead_pct": 5.39
+      },
+      "sudoku_results_summary": "Semi-AR: 0.0%–0.4% (Dream 0.0 / LLaDA 0.3 / LLaDA-1.5 0.4); Confidence: 17.1%–20.7%; Margin: 25.8%–31.2%; CORD: 36.1%–37.1%",
+      "slide_results_short": "Semi-AR: 0.0–0.4%; Margin: 25.8–31.2%; CORD: 36.1–37.1%",
+      "group3_highlight": "Cùng xác nhận thứ tự tuần tự Semi-AR sụp đổ (0.0%–0.4%, tương đồng TinyARM 0.00% trên Radcliffe/Extreme) và Margin vượt trội Confidence. TinyMDM 4.76M training-free của Nhóm 3 đạt 96.27% Std (+59.17% so với CORD max 37.1% ở bối cảnh chuyên biệt).",
+      "verification_status": "VERIFIED",
+      "pdf_check_notes": "Đã xác minh 100% từ Table 1 PDF arXiv:2610.39372: Semi-AR (0.0/0.3/0.4%), Confidence (17.1/19.1/20.7%), Margin (25.8/26.9/31.2%), CORD (36.1/36.2/37.1%), +0.53M tham số trainable (5.39% latency overhead)."
+    },
+    {
+      "id": "mohamud_2026",
+      "short_name": "Mohamud et al. (ICLR 2026 W.)",
+      "role": "Adaptive Order Policies",
+      "authors": "Mohamud, J. H., Hasan, M., Ravanelli, M., & Bengio, Y.",
+      "author_order_note": "Thống nhất thứ tự theo arXiv v3 (Mohamud, J. H., Hasan, M., ...); bản Workshop ICLR 2026 trên OpenReview đảo nhẹ thứ tự 2 đồng tác giả đầu (Hasan, M., Mohamud, J. H., ...).",
+      "title": "Adaptive Order Policies for Masked Diffusion",
+      "venue_or_arxiv": "ReALM-GEN Workshop at ICLR 2026 / arXiv:2606.00295 (v3, 10/2026)",
+      "pdf_url": "https://arxiv.org/pdf/2606.00295",
+      "model_and_scale": "MDM + Learned Order Policy (<50K tham số)",
+      "ordering_mechanism": "Random, Entropy, High Conf., Margin, Learned Policy (<50K)",
+      "needs_extra_policy_training": true,
+      "policy_training_label": "Có (Train Policy / Joint)",
+      "eval_context": "Chuyên biệt Sudoku 9×9",
+      "sudoku_results_raw": {
+        "random_pct": 7.33,
+        "random_std_pct": 0.07,
+        "entropy_pct": 25.48,
+        "entropy_std_pct": 0.15,
+        "high_conf_gumbel05_pct": 18.26,
+        "high_conf_clean_pct": 89.84,
+        "margin_min_pct": 88.67,
+        "margin_max_pct": 91.53,
+        "learned_policy_min_pct": 90.82,
+        "learned_policy_max_pct": 93.75
+      },
+      "sudoku_results_summary": "Random: 7.33 ± 0.07%; Entropy: 25.48 ± 0.15%; High Conf. có Gumbel 0.5: 18.26% / tắt nhiễu: 89.84%; Margin: 88.67%–91.53%; Learned Policy: 90.82%–93.75%",
+      "slide_results_short": "Entropy: 25.48%; Margin: 88.67–91.53%; Policy: 90.82–93.75%",
+      "group3_highlight": "Nhóm 3 KHÔNG cần train thêm policy nhưng vẫn vượt +2.52% so với Learned Policy cao nhất (96.27% vs 93.75%) nhờ tinh chỉnh tắt nhiễu Gumbel (g=0.0); đồng thời tái khẳng định hiện tượng nhiễu phá hủy hiệu năng (High Conf. 89.84%→18.26% vs Nhóm 3 Std 95.8%→12.4%, Extreme 21.37%→0.39%).",
+      "verification_status": "VERIFIED",
+      "pdf_check_notes": "Đã xác minh đầy đủ arXiv:2606.00295 (v3, 10/2026) & ReALM-GEN Workshop @ ICLR 2026; lưu ý bản OpenReview đảo nhẹ thứ tự 2 đồng tác giả đầu (Hasan, M., Mohamud, J. H., ...)."
+    },
+    {
+      "id": "xu_2026",
+      "short_name": "Xu et al. (ICML 2026)",
+      "role": "Scheduling Thoughts (SAS)",
+      "authors": "Xu, J., Liu, M., Agrawal, A., Chen, Y., & Huang, F.",
+      "title": "Scheduling Thoughts: Learning the Order of Thought in Diffusion Language Models",
+      "venue_or_arxiv": "ICML 2026 (PMLR 306) / arXiv:2606.23567",
+      "pdf_url": "https://arxiv.org/pdf/2606.23567",
+      "pmlr_pdf_url": "https://raw.githubusercontent.com/mlresearch/v306/main/assets/xu26ah/xu26ah.pdf",
+      "model_and_scale": "MDM 1B + SAS (RL / GRPO Policy)",
+      "ordering_mechanism": "Best heuristic vs. SAS (học thứ tự bằng RL / GRPO)",
+      "needs_extra_policy_training": true,
+      "policy_training_label": "Có (RL / GRPO Policy)",
+      "eval_context": "DLM 1B đánh giá trên bài toán Sudoku",
+      "sudoku_results_raw": {
+        "best_heuristic_mdm_1b_pct": 82.0,
+        "sas_mdm_1b_pct": 91.8,
+        "sas_stage2_finetuned_pct": 97.5
+      },
+      "sudoku_results_summary": "Best heuristic trên MDM 1B: 82.0%; SAS (MDM 1B): 91.8% (đạt 97.5% nếu fine-tune thêm giai đoạn 2)",
+      "slide_results_short": "Best heuristic (1B): 82.0%; SAS RL (1B): 91.8% (97.5% stage-2 FT)",
+      "group3_highlight": "TinyMDM 4.76M của Nhóm 3 (nhỏ hơn ~210× so với MDM 1B, không tốn chi phí huấn luyện RL/GRPO) vẫn vượt +4.47% trên Std (96.27% vs 91.8% của SAS giai đoạn 1; chỉ kém nhẹ 97.5% khi SAS fine-tune thêm giai đoạn 2).",
+      "verification_status": "VERIFIED",
+      "pdf_check_notes": "Đã xác minh chính thức ICML 2026 (PMLR 306) / arXiv:2606.23567 (kèm link PMLR PDF) và số liệu 82.0% / 91.8% (97.5% stage-2 FT)."
+    },
+    {
+      "id": "group3_2026",
+      "short_name": "Project Nhóm 3 (2026)",
+      "role": "TinyMDM Pre-LN (Ours)",
+      "authors": "Nhóm 3 — Nhập môn Trí tuệ Nhân tạo (2026)",
+      "title": "Adaptive Inference in Masked Diffusion Models for 9×9 Sudoku (Zero-Shot 5-Dataset Benchmark)",
+      "venue_or_arxiv": "Final Project Report (Intro to AI, 2026)",
+      "model_and_scale": "TinyMDM 4.76M (Pre-LN) vs. TinyARM 4.79M + 3 CSP",
+      "ordering_mechanism": "Margin (g=0.0), Top Prob, Random, Entropy, Margin (g=0.5); steps=50, multinomial",
+      "needs_extra_policy_training": false,
+      "policy_training_label": "Không (Training-free)",
+      "eval_context": "Chuyên biệt Sudoku 9×9 — 5 bộ dữ liệu (2 Radcliffe + 3 Zero-Shot độc lập, 0% rò rỉ, 100% đơn nghiệm)",
+      "sudoku_results_raw": {
+        "radcliffe_standard": {
+          "display_name": "Radcliffe Standard",
+          "num_samples": 500,
+          "regime": "In-Distribution (Read-Only)",
+          "methods": {
+            "mdm_margin": {
+              "mean": 96.26666666666665,
+              "std": 0.4714045207910317,
+              "formatted": "96.27 ± 0.47%"
+            },
+            "mdm_top_prob": {
+              "mean": 96.19999999999999,
+              "std": 0.32659863237108927,
+              "formatted": "96.20 ± 0.33%"
+            },
+            "mdm_random": {
+              "mean": 4.800000000000001,
+              "std": 1.5748015748023623,
+              "formatted": "4.80 ± 1.57%"
+            },
+            "tiny_arm": {
+              "mean": 0.0,
+              "std": 0.0,
+              "formatted": "0.00 ± 0.00%"
+            },
+            "csp_mrv": {
+              "mean": 100.0,
+              "std": 0.0,
+              "formatted": "100.00 ± 0.00%"
+            },
+            "csp_backtracking": {
+              "mean": 79.0,
+              "std": 0.0,
+              "formatted": "79.00 ± 0.00%"
+            },
+            "csp_ac3": {
+              "mean": 2.6,
+              "std": 0.0,
+              "formatted": "2.60 ± 0.00%"
+            }
+          }
+        },
+        "radcliffe_hard": {
+          "display_name": "Radcliffe Hard",
+          "num_samples": 500,
+          "regime": "Easy-to-Hard (Read-Only)",
+          "methods": {
+            "mdm_margin": {
+              "mean": 45.666666666666664,
+              "std": 0.2494438257849298,
+              "formatted": "45.67 ± 0.25%"
+            },
+            "mdm_top_prob": {
+              "mean": 47.800000000000004,
+              "std": 0.6531972647421814,
+              "formatted": "47.80 ± 0.65%"
+            },
+            "mdm_random": {
+              "mean": 1.8666666666666665,
+              "std": 0.6798692684790381,
+              "formatted": "1.87 ± 0.68%"
+            },
+            "tiny_arm": {
+              "mean": 0.0,
+              "std": 0.0,
+              "formatted": "0.00 ± 0.00%"
+            },
+            "csp_mrv": {
+              "mean": 100.0,
+              "std": 0.0,
+              "formatted": "100.00 ± 0.00%"
+            },
+            "csp_backtracking": {
+              "mean": 78.2,
+              "std": 0.0,
+              "formatted": "78.20 ± 0.00%"
+            },
+            "csp_ac3": {
+              "mean": 0.0,
+              "std": 0.0,
+              "formatted": "0.00 ± 0.00%"
+            }
+          }
+        },
+        "kaggle": {
+          "display_name": "Kaggle 1M",
+          "num_samples": 500,
+          "regime": "Zero-Shot (New)",
+          "methods": {
+            "mdm_margin": {
+              "mean": 100.0,
+              "std": 0.0,
+              "formatted": "100.00 ± 0.00%"
+            },
+            "mdm_top_prob": {
+              "mean": 100.0,
+              "std": 0.0,
+              "formatted": "100.00 ± 0.00%"
+            },
+            "mdm_random": {
+              "mean": 99.13333333333333,
+              "std": 0.3771236166328307,
+              "formatted": "99.13 ± 0.38%"
+            },
+            "tiny_arm": {
+              "mean": 43.6,
+              "std": 0.0,
+              "formatted": "43.60 ± 0.00%"
+            },
+            "csp_mrv": {
+              "mean": 100.0,
+              "std": 0.0,
+              "formatted": "100.00 ± 0.00%"
+            },
+            "csp_backtracking": {
+              "mean": 100.0,
+              "std": 0.0,
+              "formatted": "100.00 ± 0.00%"
+            },
+            "csp_ac3": {
+              "mean": 100.0,
+              "std": 0.0,
+              "formatted": "100.00 ± 0.00%"
+            },
+            "mdm_margin_gumbel_0.5": {
+              "mean": 99.59999999999998,
+              "std": 0.16329931618554172,
+              "formatted": "99.60 ± 0.16%"
+            },
+            "mdm_entropy": {
+              "mean": 100.0,
+              "std": 0.0,
+              "formatted": "100.00 ± 0.00%"
+            }
+          }
+        },
+        "satnet": {
+          "display_name": "SATNet 9×9",
+          "num_samples": 500,
+          "regime": "Zero-Shot (New)",
+          "methods": {
+            "mdm_margin": {
+              "mean": 100.0,
+              "std": 0.0,
+              "formatted": "100.00 ± 0.00%"
+            },
+            "mdm_top_prob": {
+              "mean": 100.0,
+              "std": 0.0,
+              "formatted": "100.00 ± 0.00%"
+            },
+            "mdm_random": {
+              "mean": 99.33333333333333,
+              "std": 0.2494438257849279,
+              "formatted": "99.33 ± 0.25%"
+            },
+            "tiny_arm": {
+              "mean": 52.0,
+              "std": 0.0,
+              "formatted": "52.00 ± 0.00%"
+            },
+            "csp_mrv": {
+              "mean": 100.0,
+              "std": 0.0,
+              "formatted": "100.00 ± 0.00%"
+            },
+            "csp_backtracking": {
+              "mean": 100.0,
+              "std": 0.0,
+              "formatted": "100.00 ± 0.00%"
+            },
+            "csp_ac3": {
+              "mean": 100.0,
+              "std": 0.0,
+              "formatted": "100.00 ± 0.00%"
+            },
+            "mdm_margin_gumbel_0.5": {
+              "mean": 99.8,
+              "std": 0.16329931618554752,
+              "formatted": "99.80 ± 0.16%"
+            },
+            "mdm_entropy": {
+              "mean": 100.0,
+              "std": 0.0,
+              "formatted": "100.00 ± 0.00%"
+            }
+          }
+        },
+        "extreme": {
+          "display_name": "Extreme",
+          "num_samples": 170,
+          "regime": "Zero-Shot Stress Test (New)",
+          "methods": {
+            "mdm_margin": {
+              "mean": 21.372549019607842,
+              "std": 1.6867304445181606,
+              "formatted": "21.37 ± 1.69%"
+            },
+            "mdm_top_prob": {
+              "mean": 20.58823529411765,
+              "std": 0.48029210642807385,
+              "formatted": "20.59 ± 0.48%"
+            },
+            "mdm_random": {
+              "mean": 0.39215686274509803,
+              "std": 0.277296776935901,
+              "formatted": "0.39 ± 0.28%"
+            },
+            "tiny_arm": {
+              "mean": 0.0,
+              "std": 0.0,
+              "formatted": "0.00 ± 0.00%"
+            },
+            "csp_mrv": {
+              "mean": 100.0,
+              "std": 0.0,
+              "formatted": "100.00 ± 0.00%"
+            },
+            "csp_backtracking": {
+              "mean": 24.705882352941178,
+              "std": 0.0,
+              "formatted": "24.71 ± 0.00%"
+            },
+            "csp_ac3": {
+              "mean": 0.0,
+              "std": 0.0,
+              "formatted": "0.00 ± 0.00%"
+            },
+            "mdm_margin_gumbel_0.5": {
+              "mean": 0.39215686274509803,
+              "std": 0.277296776935901,
+              "formatted": "0.39 ± 0.28%"
+            },
+            "mdm_entropy": {
+              "mean": 20.784313725490197,
+              "std": 1.543923112551335,
+              "formatted": "20.78 ± 1.54%"
+            }
+          }
+        }
+      },
+      "sudoku_results_summary": "MDM Margin (g=0.0): **Radcliffe Std 96.27 ± 0.47%** (TopProb 96.20%, Rand 4.80%, ARM 0.00%); **Radcliffe Hard 45.67 ± 0.25%** (TopProb 47.80%, Rand 1.87%, ARM 0.00%); **Zero-Shot Kaggle 100.00%** (ARM 43.60%); **Zero-Shot SATNet 100.00%** (ARM 52.00%); **Zero-Shot Extreme 21.37 ± 1.69%** (Entropy 20.78%, TopProb 20.59%, Rand 0.39%, Gumbel 0.5 0.39%, ARM 0.00%)",
+      "slide_results_short": "Margin: Std 96.27%; Hard 45.67%; Kaggle/SATNet 100%; Extreme 21.37% (ARM 0–52%)",
+      "group3_highlight": "Dẫn đầu độ chính xác In-dist (96.27% ± 0.47%) mà KHÔNG cần train thêm policy; mở rộng đánh giá Zero-Shot qua 5 bộ dữ liệu (2,170 bảng kiểm thử, 0% rò rỉ, 100% đơn nghiệm); trên Extreme (170 bảng), Margin (21.37%) gấp 54.5× Random & Gumbel 0.5 (0.39%).",
+      "verification_status": "VERIFIED_FROM_REPO_JSON",
+      "pdf_check_notes": "Tự động trích xuất 100% từ results/cross_dataset_metrics.json (T08) và results/final_metrics_9x9.json."
+    }
+  ],
+  "computed_deltas": {
+    "delta_vs_kim_mdm_std": 6.7767,
+    "delta_vs_kim_arm_with_order_std": 9.0867,
+    "delta_vs_kim_mdm_hard": -4.2133,
+    "delta_vs_kim_arm_with_order_hard": 13.0967,
+    "delta_vs_bertolani_dream7b": 21.2667,
+    "delta_vs_bertolani_qwen3_8b": 88.2667,
+    "delta_vs_zhou_cord_max": 59.1667,
+    "delta_vs_zhou_margin_max": 65.0667,
+    "delta_vs_mohamud_policy_max": 2.5167,
+    "delta_vs_mohamud_margin_max": 4.7367,
+    "delta_vs_xu_sas": 4.4667,
+    "delta_vs_xu_best_heuristic": 14.2667,
+    "delta_std_margin_vs_random": 91.4667,
+    "delta_hard_margin_vs_random": 43.8,
+    "delta_kaggle_margin_vs_arm": 56.4,
+    "delta_satnet_margin_vs_arm": 48.0,
+    "delta_extreme_margin_vs_random": 20.9804,
+    "ratio_extreme_margin_vs_random": 54.5,
+    "delta_extreme_margin_vs_entropy": 0.5882,
+    "delta_extreme_margin_vs_gumbel05": 20.9804,
+    "delta_kaggle_gumbel05_vs_g0": -0.4,
+    "delta_satnet_gumbel05_vs_g0": -0.2,
+    "delta_extreme_gumbel05_vs_g0": -20.9804,
+    "radcliffe_ablation_std_gumbel05_vs_g0": -83.4,
+    "radcliffe_ablation_hard_gumbel05_vs_g0": -41.6,
+    "param_ratio_vs_kim_mdm6m": 1.26,
+    "param_ratio_vs_xu_mdm1b": 210.1,
+    "param_ratio_vs_dream7b": 1470.6
+  },
+  "radcliffe_ablation_gumbel": {
+    "standard": {
+      "g0": 95.8,
+      "g05": 12.4,
+      "delta": -83.4
+    },
+    "hard": {
+      "g0": 47.0,
+      "g05": 5.4,
+      "delta": -41.6
+    }
+  },
+  "cross_mechanism_analysis": {
+    "group_a_arm_semiar_failure": [
+      {
+        "work": "Project Nhóm 3 (2026)",
+        "model_scale": "TinyARM 4.79M (Chuyên biệt)",
+        "decoding": "Causal Left-to-Right (argmax)",
+        "results": "Kaggle: 43.60%; SATNet: 52.00%; Radcliffe Std: 0.00%; Radcliffe Hard: 0.00%; Extreme: 0.00%",
+        "insight": "Chỉ giải được một phần đề tuyến tính dễ (Kaggle/SATNet ~44–52%), sụp hoàn toàn 0.00% ngay khi bảng đòi hỏi suy luận ràng buộc sâu."
+      },
+      {
+        "work": "Kim et al. (ICML 2025)",
+        "model_scale": "ARM 42M (Chuyên biệt)",
+        "decoding": "Left-to-Right w/o ordering",
+        "results": "Sudoku 9×9: 9.73% (tăng lên 87.18% Std / 32.57% Hard chỉ khi huấn luyện kèm ordering)",
+        "insight": "Nút thắt thứ tự cố định L2R kìm hãm ARM ngay cả khi tăng gấp ~9× số tham số."
+      },
+      {
+        "work": "Bertolani et al. (CLiC-it 2026)",
+        "model_scale": "Qwen3-8B (LLM đa dụng)",
+        "decoding": "Autoregressive L2R",
+        "results": "Sudoku: 8.0% (so với Dream-7B DLM: 75.00%)",
+        "insight": "Ngay ở quy mô 8 tỷ tham số, kiến trúc nhân quả L2R vẫn gặp rào cản căn bản với bài toán CSP."
+      },
+      {
+        "work": "Zhou et al. (arXiv 10/2026)",
+        "model_scale": "LLaDA-8B / LLaDA-1.5-8B / Dream-7B",
+        "decoding": "Semi-AR decoding",
+        "results": "Sudoku: 0.0%–0.4% (so với Margin 25.8%–31.2%, CORD 36.1%–37.1%)",
+        "insight": "Ép mô hình diffusion giải mã theo khối bán tuần tự (Semi-AR) tái tạo đúng điểm yếu chí mạng của ARM."
+      }
+    ],
+    "group_b_gumbel_and_entropy": [
+      {
+        "work": "Project Nhóm 3 (2026) — Gumbel Noise",
+        "model_scale": "TinyMDM 4.76M",
+        "setting": "Margin g=0.0 vs. Margin g=0.5 (steps=50, multinomial)",
+        "results": "Kaggle: 100.00% → 99.60% (Δ=-0.40%); SATNet: 100.00% → 99.80% (Δ=-0.20%); Radcliffe Std (Ablation s=42): 95.8% → 12.4% (Δ=-83.4%); Radcliffe Hard (Ablation s=42): 47.0% → 5.4% (Δ=-41.6%); Extreme: 21.37% → 0.39% (Δ=-20.98%)",
+        "insight": "Nhiễu Gumbel 0.5 phá vỡ trật tự chọn ô tất định trên bảng khó/siêu khó (sụp -83.4% trên Std và -20.98% trên Extreme về ngang Random 0.39%)."
+      },
+      {
+        "work": "Kim et al. (ICML 2025) — Gumbel Reference",
+        "model_scale": "MDM 6M",
+        "setting": "Margin + Gumbel 0.5 (Phụ lục D.2)",
+        "results": "Std: 89.49%; Hard: 49.88% (Top Prob: 18.51%, Random: 6.88%)",
+        "insight": "Bài báo gốc dùng Gumbel 0.5 làm cấu hình tham chiếu; Nhóm 3 chứng minh tắt nhiễu (g=0.0) cải thiện mạnh độ ổn định và độ chính xác trên Pre-LN TinyMDM."
+      },
+      {
+        "work": "Mohamud et al. (ICLR 2026 W.) — Noise & Entropy",
+        "model_scale": "MDM + Learned Policy (<50K)",
+        "setting": "High Conf. (có/tắt nhiễu) & Entropy baseline",
+        "results": "High Conf.: 89.84% (tắt nhiễu) → 18.26% (có nhiễu, Δ=-71.58%); Entropy: 25.48%; Margin: 88.67%–91.53%",
+        "insight": "Đồng thuận hoàn toàn với phát hiện của Nhóm 3: nhiễu làm sụp độ chính xác (-71.58%), trong khi Margin vượt trội Entropy."
+      },
+      {
+        "work": "Project Nhóm 3 (2026) — Min Entropy Contrast",
+        "model_scale": "TinyMDM 4.76M",
+        "setting": "Min Shannon Entropy (-H(p_i), g=0.0, steps=50, multinomial)",
+        "results": "Kaggle: 100.00%; SATNet: 100.00%; Extreme: 20.78% (so với Margin: 21.37%, Δ=+0.59%)",
+        "insight": "Khi cùng tắt nhiễu Gumbel (g=0.0), Min Entropy đạt hiệu năng cao (20.78% trên Extreme) nhưng vẫn thấp nhẹ hơn Top Prob. Margin (21.37%) — xác nhận Margin sắc bén hơn trong việc phân tách Top-1 vs Top-2 ứng viên."
+      }
+    ]
+  }
+}
