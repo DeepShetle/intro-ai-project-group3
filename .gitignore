@@ -4,28 +4,42 @@ CONTEXT_TV5.md
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
+test.py
 
-# Dữ liệu & Trọng số mô hình (Không commit lên Git)
+# Dữ liệu & Trọng số mô hình (TUYỆT ĐỐI không commit file nặng lên Git)
 data/
 data/raw_cross_datasets/
 data/staged_cross_datasets/
 checkpoints/
 *.npz
 *.pt
+*.pth
 *.ckpt
 *.csv
-results/
+*.pkl
 baseline_*.npz
 
-*.pkl
+# Thư mục kết quả: chặn toàn bộ file nặng / tạm, chỉ mở khóa 4 file tổng hợp nhẹ T08-T10
+results/*
+results/smoke_test_*
+results/*_resume*
+results/*.tmp
+!results/cross_dataset_metrics.json
+!results/sota_comparison_2025_2026.json
+!results/fig5_cross_dataset.png
+!results/fig5_cross_dataset.pdf
 
-# Tài liệu nội bộ & ghi chú làm việc (không đưa lên repo chính thức)
+# Tài liệu nội bộ & ghi chú nháp (chỉ mở khóa bộ tài liệu chuẩn T01-T11)
 CONTEXT_AI.md
 THONG_BAO_CHOT_KIEM_DINH_14H00.md
 master_agent_context_final_project.md
-docs/test.md
 context_tv5_integration_visualizer_demo_9x9.md
 context_tv4_metrics_evaluation_figures_9x9.md
 context_tv3_adaptive_inference_ablation_9x9.md
 context_tv2_models_training_9x9.md
-docs/
+docs/*
+!docs/T01_ZERO_SHOT_PROTOCOL.md
+!docs/T04_CROSS_DATASET_STATS.md
+!docs/T08_CROSS_DATASET_SUMMARY.md
+!docs/T10_SOTA_COMPARISON_2025_2026.md
+!docs/T11_SOTA_ANALYSIS_AND_REFERENCES.md
